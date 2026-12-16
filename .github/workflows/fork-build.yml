@@ -1,0 +1,66 @@
+name: Fork build (Windows portable)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/fork-build.yml"
+
+permissions:
+  contents: write
+
+env:
+  VIVA_REF: 78865670b35e107c3f96ab605a3ac333aa739591
+
+jobs:
+  windows-amd64:
+    name: Windows amd64 portable zip
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: motty
+      - uses: actions/checkout@v7
+        with:
+          repository: vivaui/viva
+          ref: ${{ env.VIVA_REF }}
+          path: viva
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: motty/go.mod
+          cache-dependency-path: motty/go.sum
+      - name: Build motty.exe and portable zip
+        working-directory: motty
+        run: |
+          set -euo pipefail
+          mkdir -p dist program
+          (cd ../viva && go build -o "$GITHUB_WORKSPACE/motty/viva-cli" ./cmd/viva)
+          ./viva-cli build --target windows --arch amd64 -o program/motty.exe
+          go run ./tools/portablezip -program program/motty.exe -time "$(date -u +%s)" \
+            -o dist/motty-fork-windows-amd64.zip \
+            -file internal/localshell/conpty/LICENSE.txt=conpty/LICENSE.txt \
+            -file internal/localshell/conpty/x64/arm64/OpenConsole.exe=conpty/x64/arm64/OpenConsole.exe \
+            -file internal/localshell/conpty/x64/conpty.dll=conpty/x64/conpty.dll \
+            -file internal/localshell/conpty/x64/x64/OpenConsole.exe=conpty/x64/x64/OpenConsole.exe
+          ls -lh dist/
+          sha256sum dist/motty-fork-windows-amd64.zip | tee dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: motty-fork-windows-amd64
+          path: motty/dist/*
+      - name: Publish to fork Release
+        working-directory: motty
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="fork-build-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          notes="Fork build of xiaoguan521/motty @ $GITHUB_SHA, including upstream PR t8y2/motty#3187 (detachable module windows). Unsigned Windows amd64 portable zip; unzip and run motty.exe. Settings -> General -> Module window behaviour -> File transfer -> Independent window."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/motty-fork-windows-amd64.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" dist/motty-fork-windows-amd64.zip dist/SHA256SUMS.txt --title "Motty fork build $tag" --notes "$notes"
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_STEP_SUMMARY"
+          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
