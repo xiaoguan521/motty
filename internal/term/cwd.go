@@ -44,6 +44,7 @@ func (t *Terminal) SetPromptStart(fn func()) { t.promptStartFn = fn }
 func (t *Terminal) SetPromptToken(token string) {
 	if token != t.promptToken {
 		t.cwd = Cwd{}
+		t.shellSuggestionColor = 0
 	}
 	t.promptToken = token
 }
@@ -51,6 +52,10 @@ func (t *Terminal) SetPromptToken(token string) {
 // SetCommandStart receives the owning shell's OSC 133 C before execution,
 // including commands that readline takes from previously submitted typeahead.
 func (t *Terminal) SetCommandStart(fn func()) { t.commandStartFn = fn }
+
+// SetCommandFinished receives OSC 133 D with a nonnegative exit status.
+// Like the prompt callbacks, it runs during Write and honors SetPromptToken.
+func (t *Terminal) SetCommandFinished(fn func(int)) { t.commandFinishedFn = fn }
 
 // WorkingDirectory is the last directory the shell reported, or false.
 func (t *Terminal) WorkingDirectory() (Cwd, bool) { return t.cwd, t.cwd.Path != "" }
@@ -106,4 +111,41 @@ func parseCwd(value string) (Cwd, bool) {
 		}
 	}
 	return Cwd{Host: parsed.Hostname(), Path: parsed.Path}, true
+}
+
+// SetHomeDirectory receives token-bound shell home metadata. The owner decides
+// whether this shell is at its prompt and whether the path belongs to it.
+func (t *Terminal) SetHomeDirectory(fn func(string)) { t.homeDirectoryFn = fn }
+
+func (t *Terminal) homeDirectoryReport(text []byte) {
+	if t.promptToken == "" || t.homeDirectoryFn == nil || len(text) > maxCwd*3+256 {
+		return
+	}
+	parts := strings.SplitN(string(text), ";", 3)
+	if len(parts) != 3 || parts[0] != "motty-home" || parts[1] != t.promptToken {
+		return
+	}
+	home, err := url.PathUnescape(parts[2])
+	if err != nil || home == "" || len(home) > maxCwd || strings.IndexFunc(home, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return
+	}
+	t.homeDirectoryFn(home)
+}
+
+// SetShellDirectory receives directory reports that match the prompt token.
+func (t *Terminal) SetShellDirectory(fn func(Cwd, string)) { t.shellDirectoryFn = fn }
+
+func (t *Terminal) shellDirectoryReport(text []byte) {
+	if t.promptToken == "" || t.shellDirectoryFn == nil {
+		return
+	}
+	kind, rest, _ := strings.Cut(string(text), ";")
+	token, report, ok := strings.Cut(rest, ";")
+	prompt, uri, hasPrompt := strings.Cut(report, ";")
+	if kind != "motty-cwd" || !ok || !hasPrompt || prompt == "" || len(prompt) > 32 || token != t.promptToken {
+		return
+	}
+	if cwd, ok := parseCwd(uri); ok {
+		t.shellDirectoryFn(cwd, prompt)
+	}
 }

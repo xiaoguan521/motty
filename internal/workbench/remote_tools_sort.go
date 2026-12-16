@@ -7,14 +7,15 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
 	"motty/internal/remotetools"
+
+	"github.com/vivaui/viva/components"
+	"github.com/vivaui/viva/gfx"
 )
 
-var remoteColumnCounts = [...]int{remoteProcesses: 6, remoteContainers: 5, remoteImages: 4, remoteVolumes: 3, remoteNetworks: 4, remoteCompose: 3}
+var remoteColumnCounts = [...]int{remoteProcesses: 7, remoteContainers: 9, remoteImages: 5, remoteVolumes: 4, remoteNetworks: 5, remoteCompose: 3}
 
-func remoteTableHeaderID(tab remoteTab, column int) ui.ID {
+func remoteTableHeaderID(tab remoteTab, column int) gfx.ID {
 	if tab == remoteProcesses {
 		if column == 2 {
 			return hitRemoteSortCPU
@@ -23,7 +24,7 @@ func remoteTableHeaderID(tab remoteTab, column int) ui.ID {
 			return hitRemoteSortMemory
 		}
 	}
-	return hitRemoteSortColumns.At(int(tab)*6 + column)
+	return hitRemoteSortColumns.At(int(tab)*remoteMaxColumns + column)
 }
 
 func (view *remoteToolsView) tableSort() components.TableSortState {
@@ -43,7 +44,10 @@ func (view *remoteToolsView) tableSort() components.TableSortState {
 	return components.TableSortState{}
 }
 
-func (state *State) clickRemoteTableSort(id ui.ID) bool {
+func (state *State) clickRemoteTableSort(id gfx.ID) bool {
+	if !state.remoteToolsVisible() {
+		return false
+	}
 	view := &state.remote
 	for column := 0; column < remoteColumnCounts[view.tab]; column++ {
 		if id != remoteTableHeaderID(view.tab, column) {
@@ -53,7 +57,7 @@ func (state *State) clickRemoteTableSort(id ui.ID) bool {
 			return true
 		}
 		view.ordering[view.tab] = view.tableSort().Toggle(column)
-		view.page, view.pageText = 0, ""
+		view.resetScroll = true
 		// The searchable snapshot is independent of the chosen sort order.
 		// Header changes never issue another remote query.
 		if view.tab == remoteProcesses && (column == 2 || column == 3) {
@@ -79,10 +83,35 @@ func (state *State) sortRemoteRows() {
 	if column < 0 || column >= remoteColumnCounts[view.tab] {
 		return
 	}
-	numeric := view.tab == remoteProcesses && (column == 0 || column == 2 || column == 3 || column == 4) || view.tab == remoteImages && (column == 2 || column == 3)
+	numeric := view.tab == remoteProcesses && (column == 0 || column >= 2 && column <= 5) ||
+		view.tab == remoteContainers && (column == 2 || column == 3 || column == 6) ||
+		view.tab == remoteImages && (column == 2 || column == 3 || column == 4)
 	for i := range view.rows {
 		row := &view.rows[i]
-		value := strings.TrimSpace(row.cells[column])
+		if view.tab == remoteImages && column == 4 {
+			// Usage: used images sort after unused ones.
+			row.orderNumber, row.orderValid, row.orderText = 0, true, ""
+			if row.inUse {
+				row.orderNumber = 1
+			}
+			continue
+		}
+		if view.tab == remoteVolumes && column == 3 {
+			// Containers: in-use volumes sort by their container names; unused
+			// volumes stay last in either direction.
+			row.orderText = strings.ToLower(strings.TrimSpace(row.cells[column]))
+			row.orderValid = row.inUse && row.orderText != ""
+			continue
+		}
+		value := row.cells[column]
+		if row.raw[column] != "" {
+			value = row.raw[column]
+		}
+		if view.tab == remoteProcesses && column == 5 {
+			// Port lists are in numeric order. Sort rows by the lowest port.
+			value, _, _ = strings.Cut(value, ",")
+		}
+		value = strings.TrimSpace(value)
 		row.orderText = strings.ToLower(value)
 		row.orderValid = value != "" && value != "-" && value != "--" && row.orderText != "n/a" && row.orderText != "<none>"
 		if numeric {
@@ -94,6 +123,8 @@ func (state *State) sortRemoteRows() {
 			case view.tab == remoteImages && column == 3:
 				row.orderNumber, row.orderValid = remoteCreatedAge(value)
 				row.orderNumber = -row.orderNumber // chronological order: oldest first
+			case view.tab == remoteContainers && column == 3:
+				row.orderNumber, row.orderValid = remoteContainerMemoryBytes(value)
 			default:
 				var err error
 				row.orderNumber, err = strconv.ParseFloat(value, 64)
@@ -121,6 +152,16 @@ func (state *State) sortRemoteRows() {
 		}
 		return result
 	})
+}
+
+// remoteContainerMemoryBytes reads the used part of docker stats' "used / limit"
+// figure, so the memory column orders by what the container actually holds.
+func remoteContainerMemoryBytes(value string) (float64, bool) {
+	used, _, found := strings.Cut(value, " / ")
+	if !found {
+		return 0, false
+	}
+	return remoteSizeBytes(strings.TrimSpace(used))
 }
 
 func remoteElapsedSeconds(value string) (float64, bool) {

@@ -12,11 +12,13 @@ package completion
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // FormatVersion is the layout of the encoded catalog. A cache written by an
@@ -73,6 +75,7 @@ type Node struct {
 	Children   []*Node
 
 	parent *Node
+	lazy   *lazyTree // a root of a decoded catalog whose tree is built on first use
 }
 
 // Path returns the tokens from the root command to this node.
@@ -99,12 +102,18 @@ type Catalog struct {
 	Commit  string
 	License string
 
-	roots []*Node
-	index map[string]*Node
+	roots   []*Node
+	index   map[string]*Node           // eager catalogs: every node; decoded ones: the roots
+	plugins map[string][]PluginCommand // roots "<host>-<name>" grouped by host
 
 	nodeCount  int
 	flagCount  int
 	valueCount int
+
+	// auditWarnings is the number of soft findings the content audit reported
+	// when this catalog was imported or decoded.
+	auditWarnings int
+	importStats   *ImportStats
 }
 
 // NewCatalog assembles a catalog from root nodes and derives the lookup index.
@@ -128,6 +137,7 @@ func NewCatalog(source, release, commit, license string, roots []*Node) (*Catalo
 		return nil, errors.New("completion: catalog has no root commands")
 	}
 	c.count()
+	c.plugins = buildPlugins(c.roots)
 	return c, nil
 }
 
@@ -207,6 +217,25 @@ func (c *Catalog) FlagCount() int { return c.flagCount }
 // ValueCount reports how many literal option values are available.
 func (c *Catalog) ValueCount() int { return c.valueCount }
 
+// AuditWarnings reports the soft findings of the content audit that accepted
+// this catalog. Hard findings never produce a usable catalog, so they are not
+// counted here.
+func (c *Catalog) AuditWarnings() int {
+	if c == nil {
+		return 0
+	}
+	return c.auditWarnings
+}
+
+// ImportStats returns the persisted import counters. Older catalogs have no
+// counters; unknown is distinct from an import that repaired or skipped zero.
+func (c *Catalog) ImportStats() (ImportStats, bool) {
+	if c == nil || c.importStats == nil {
+		return ImportStats{}, false
+	}
+	return *c.importStats, true
+}
+
 // Roots returns the root commands in name order.
 func (c *Catalog) Roots() []*Node { return c.roots }
 
@@ -215,7 +244,22 @@ func (c *Catalog) Lookup(path []string) *Node {
 	if len(path) == 0 {
 		return nil
 	}
-	return c.index[nodeKey(path)]
+	node := c.index[nodeKey(path[:1])]
+	for _, token := range path[1:] {
+		if node == nil {
+			return nil
+		}
+		node.load()
+		var next *Node
+		for _, child := range node.Children {
+			if child.Token == token {
+				next = child
+				break
+			}
+		}
+		node = next
+	}
+	return node
 }
 
 // Root resolves a root command token or alias.
@@ -239,6 +283,7 @@ func (c *Catalog) VisibleFlags(node *Node) []Flag {
 	if node == nil {
 		return nil
 	}
+	node.load()
 	var chain []*Node
 	for n := node; n != nil; n = n.parent {
 		chain = append(chain, n)
@@ -302,12 +347,17 @@ func (c *Catalog) Encode() []byte {
 	fmt.Fprintf(&out, "nodes\t%d\n", c.nodeCount)
 	fmt.Fprintf(&out, "flags\t%d\n", c.flagCount)
 	fmt.Fprintf(&out, "values\t%d\n", c.valueCount)
+	if stats, known := c.ImportStats(); known {
+		data, _ := json.Marshal(stats)
+		fmt.Fprintf(&out, "import-stats\t%s\n", data)
+	}
 	fmt.Fprintf(&out, "digest\t%s\n\n", hex.EncodeToString(sum[:]))
 	out.Write(bodyBytes)
 	return []byte(out.String())
 }
 
 func encodeNode(b *strings.Builder, n *Node, depth int) {
+	n.load()
 	fmt.Fprintf(b, "N\t%d\t%s\t%s\t%d\t%s\n", depth, n.Token, strings.Join(n.Aliases, ","), boolInt(n.Hidden), n.Desc)
 	for _, f := range n.Flags {
 		encodeFlag(b, "f", f)
@@ -351,11 +401,19 @@ func boolInt(v bool) int {
 // Decode parses and validates an encoded catalog. Every bound is enforced here
 // as well as in the importer: a cache file is untrusted input.
 func Decode(data []byte) (*Catalog, error) {
-	headerEnd := strings.Index(string(data), "\n\n")
+	// The catalog keeps strings that point into data, so data must stay
+	// unmodified for as long as the catalog lives. The built-in snapshot is
+	// read-only program data; a cache file is read once and not reused.
+	var whole string
+	if len(data) > 0 {
+		whole = unsafe.String(&data[0], len(data))
+	}
+	headerEnd := strings.Index(whole, "\n\n")
 	if headerEnd < 0 {
 		return nil, errors.New("completion: truncated catalog header")
 	}
-	header := string(data[:headerEnd])
+	header := whole[:headerEnd]
+	text := whole[headerEnd+2:]
 	body := data[headerEnd+2:]
 
 	meta := make(map[string]string, 10)
@@ -393,79 +451,11 @@ func Decode(data []byte) (*Catalog, error) {
 		Release: meta["release"],
 		Commit:  meta["commit"],
 		License: meta["license"],
-		index:   make(map[string]*Node, 8192),
+		index:   make(map[string]*Node, 1024),
 	}
-	var stack []*Node
-	var last *Node
-	var nodes, flags, values int
-	lines := strings.Split(string(body), "\n")
-	for number, line := range lines {
-		if line == "" {
-			continue
-		}
-		fields := strings.Split(line, "\t")
-		switch fields[0] {
-		case "N":
-			if len(fields) != 6 {
-				return nil, fmt.Errorf("completion: malformed node line %d", number+1)
-			}
-			depth, err := strconv.Atoi(fields[1])
-			if err != nil || depth < 0 || depth > maxDepth {
-				return nil, fmt.Errorf("completion: invalid node depth on line %d", number+1)
-			}
-			n := &Node{
-				Token:   fields[2],
-				Aliases: nil,
-				Hidden:  fields[4] == "1",
-				Desc:    fields[5],
-			}
-			if fields[3] != "" {
-				n.Aliases = strings.Split(fields[3], ",")
-			}
-			// The digest only detects damage; a node name is typed into the
-			// shell, so it must be as plain as the importer insists.
-			if !validTokenPart(n.Token) {
-				return nil, fmt.Errorf("completion: command name on line %d is not a plain token", number+1)
-			}
-			for _, alias := range n.Aliases {
-				if !validTokenPart(alias) {
-					return nil, fmt.Errorf("completion: command alias on line %d is not a plain token", number+1)
-				}
-			}
-			if depth > len(stack) {
-				return nil, fmt.Errorf("completion: inconsistent node depth on line %d", number+1)
-			}
-			stack = stack[:depth]
-			if depth == 0 {
-				c.roots = append(c.roots, n)
-			} else {
-				parent := stack[depth-1]
-				parent.Children = append(parent.Children, n)
-			}
-			stack = append(stack, n)
-			last = n
-			nodes++
-		case "F":
-			if len(fields) != 7 || last == nil || stack[len(stack)-1] != last {
-				return nil, fmt.Errorf("completion: malformed flag line %d", number+1)
-			}
-			f, err := decodeFlag(fields[2], fields[3], fields[4], fields[5], fields[6])
-			if err != nil {
-				return nil, fmt.Errorf("completion: line %d: %w", number+1, err)
-			}
-			switch fields[1] {
-			case "f":
-				last.Flags = append(last.Flags, f)
-			case "p":
-				last.Persistent = append(last.Persistent, f)
-			default:
-				return nil, fmt.Errorf("completion: unknown flag kind %q on line %d", fields[1], number+1)
-			}
-			flags++
-			values += len(f.Values)
-		default:
-			return nil, fmt.Errorf("completion: unknown catalog record %q on line %d", fields[0], number+1)
-		}
+	nodes, flags, values, soft, err := c.scan(text)
+	if err != nil {
+		return nil, err
 	}
 	if nodes != want["nodes"] || len(c.roots) != want["roots"] || flags != want["flags"] || values != want["values"] {
 		return nil, errors.New("completion: catalog counts do not match the header")
@@ -473,25 +463,43 @@ func Decode(data []byte) (*Catalog, error) {
 	if len(c.roots) == 0 {
 		return nil, errors.New("completion: catalog has no root commands")
 	}
-	// Rebuild the index from the decoded tree, which also validates paths and
-	// rejects duplicates a corrupt body might hide; count() then re-derives the
-	// totals so a tampered body cannot keep a wrong header alive.
-	decodedRoots := c.roots
-	c.roots = nil
-	for _, root := range decodedRoots {
-		if err := c.indexTree(root, nil); err != nil {
-			return nil, err
+	c.nodeCount, c.flagCount, c.valueCount = nodes, flags, values
+	c.plugins = buildPlugins(c.roots)
+	shape := AuditReport{}
+	auditShape(&shape, c)
+	c.auditWarnings = soft + shape.SoftCount
+	if data, present := meta["import-stats"]; present {
+		var stats ImportStats
+		if err := json.Unmarshal([]byte(data), &stats); err != nil {
+			return nil, fmt.Errorf("completion: invalid import statistics: %w", err)
 		}
-	}
-	c.count()
-	if c.nodeCount != nodes || c.flagCount != flags || c.valueCount != values {
-		return nil, errors.New("completion: catalog counts are inconsistent")
+		if !c.validImportStats(stats) {
+			return nil, errors.New("completion: inconsistent import statistics")
+		}
+		c.importStats = &stats
 	}
 	return c, nil
 }
 
+func (c *Catalog) validImportStats(stats ImportStats) bool {
+	for _, count := range []int{
+		stats.Files, stats.Roots, stats.Nodes, stats.Flags, stats.Values,
+		stats.SkippedFiles, stats.SkippedCommands, stats.SkippedFlags,
+		stats.SkippedValues, stats.HiddenFlags, stats.RootlessDirs,
+		stats.RepairedFiles, stats.SkippedSources, stats.AuditWarnings,
+	} {
+		if count < 0 {
+			return false
+		}
+	}
+	return stats.Files > 0 && stats.SkippedSources <= stats.Files &&
+		stats.RepairedFiles <= stats.Files-stats.SkippedSources &&
+		stats.Roots == c.RootCount() && stats.Nodes == c.NodeCount() &&
+		stats.Flags == c.FlagCount() && stats.Values == c.ValueCount()
+}
+
 func decodeFlag(long, short, mods, desc, encodedValues string) (Flag, error) {
-	f := Flag{Long: long, Short: short, Desc: desc}
+	f := Flag{Long: long, Short: short, Desc: NormalizeText(desc, maxDescRunes)}
 	if f.Long == "" && f.Short == "" {
 		return Flag{}, errors.New("flag has neither a long nor a short name")
 	}
@@ -521,7 +529,7 @@ func decodeFlag(long, short, mods, desc, encodedValues string) (Flag, error) {
 			if !SafeValue(text) {
 				return Flag{}, fmt.Errorf("unsafe option value %q", text)
 			}
-			f.Values = append(f.Values, Value{Text: text, Desc: valueDesc})
+			f.Values = append(f.Values, Value{Text: text, Desc: NormalizeText(valueDesc, maxDescRunes)})
 		}
 		if len(f.Values) > maxValuesPerFlag {
 			return Flag{}, errors.New("too many option values")

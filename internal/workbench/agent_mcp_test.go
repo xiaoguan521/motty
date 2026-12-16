@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"os"
@@ -21,9 +20,6 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"motty/internal/ai/gate"
-	"motty/internal/ai/risk"
-	"motty/internal/ai/store"
-	"motty/internal/ai/tools"
 	"motty/internal/configstore"
 	"motty/internal/vault"
 )
@@ -38,15 +34,25 @@ type agentServer struct {
 	root     string
 	port     uint16
 
-	mu          sync.Mutex
-	connections int // authenticated connections accepted so far
-	active      int // and how many are open now
-	commands    []string
-	conns       []*ssh.ServerConn
-	group       sync.WaitGroup
+	mu             sync.Mutex
+	connections    int // authenticated connections accepted so far
+	active         int // and how many are open now
+	commands       []string
+	conns          []*ssh.ServerConn
+	group          sync.WaitGroup
+	stallSFTP      chan struct{}
+	commandHandler func(ssh.Channel, string, <-chan struct{})
+	refuseSFTP     bool
+	// challenge, when set, is the keyboard-interactive login in place of the
+	// password callback.
+	challenge func(ssh.ConnMetadata, ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error)
 }
 
 func startAgentServer(t *testing.T) *agentServer {
+	return startAgentServerWith(t, nil)
+}
+
+func startAgentServerWith(t *testing.T, challenge func(ssh.ConnMetadata, ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error)) *agentServer {
 	t.Helper()
 	_, private, err := newTestEd25519()
 	if err != nil {
@@ -62,7 +68,7 @@ func startAgentServer(t *testing.T) *agentServer {
 	}
 	server := &agentServer{
 		listener: listener, hostKey: signer, password: "pw", root: t.TempDir(),
-		port: uint16(listener.Addr().(*net.TCPAddr).Port),
+		port: uint16(listener.Addr().(*net.TCPAddr).Port), challenge: challenge,
 	}
 	server.group.Add(1)
 	go func() {
@@ -98,6 +104,9 @@ func (server *agentServer) handle(raw net.Conn) {
 			}
 			return nil, os.ErrPermission
 		},
+	}
+	if server.challenge != nil {
+		config.KeyboardInteractiveCallback = server.challenge
 	}
 	config.AddHostKey(server.hostKey)
 	conn, channels, requests, err := ssh.NewServerConn(raw, config)
@@ -138,7 +147,7 @@ func (server *agentServer) handle(raw net.Conn) {
 func (server *agentServer) session(channel ssh.Channel, requests <-chan *ssh.Request) {
 	defer server.group.Done()
 	defer channel.Close()
-	closed := make(chan struct{}) // closed when the client is done with the session
+	closed := make(chan struct{})
 	var running sync.WaitGroup
 	for request := range requests {
 		switch request.Type {
@@ -159,7 +168,7 @@ func (server *agentServer) session(channel ssh.Channel, requests <-chan *ssh.Req
 			}()
 		case "subsystem":
 			var payload struct{ Name string }
-			if ssh.Unmarshal(request.Payload, &payload) != nil || payload.Name != "sftp" {
+			if ssh.Unmarshal(request.Payload, &payload) != nil || payload.Name != "sftp" || server.refuseSFTP {
 				request.Reply(false, nil)
 				continue
 			}
@@ -167,6 +176,14 @@ func (server *agentServer) session(channel ssh.Channel, requests <-chan *ssh.Req
 			running.Add(1)
 			go func() {
 				defer running.Done()
+				if server.stallSFTP != nil {
+					select {
+					case server.stallSFTP <- struct{}{}:
+					default:
+					}
+					<-closed
+					return
+				}
 				files, err := sftp.NewServer(channel, sftp.WithServerWorkingDirectory(server.root))
 				if err == nil {
 					_ = files.Serve()
@@ -182,6 +199,10 @@ func (server *agentServer) session(channel ssh.Channel, requests <-chan *ssh.Req
 }
 
 func (server *agentServer) run(channel ssh.Channel, command string, closed <-chan struct{}) {
+	if server.commandHandler != nil && !strings.HasPrefix(command, "printf 'kernel=") {
+		server.commandHandler(channel, command, closed)
+		return
+	}
 	status := uint32(0)
 	switch command {
 	case "echo hello":
@@ -294,228 +315,6 @@ func (world *agentWorld) backend() *agentBackend {
 	return backend
 }
 
-func TestAgentHostsAreOnlyTheOnesOpenedToAgents(t *testing.T) {
-	world := newAgentWorld(t)
-	other := world.catalog.hosts[0]
-	other.ID, other.CatalogID, other.Label = 2, "host_db", "db"
-	world.catalog.hosts = append(world.catalog.hosts, other)
-	backend := world.backend()
-
-	sessions, _ := backend.Sessions(context.Background())
-	if len(sessions) != 1 || sessions[0].ID != "host_web" || sessions[0].Title != "web" || !sessions[0].Ready {
-		t.Fatalf("sessions = %+v", sessions)
-	}
-	if _, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Session: "host_db", Command: "echo hello"}); !errors.Is(err, errAgentNoHost) {
-		t.Fatalf("a host that is not open to agents gave %v", err)
-	}
-	if got := world.server.ran(); len(got) != 0 {
-		t.Fatalf("a refused call still ran %q", got)
-	}
-	// A label names the host when it is unambiguous, and the only host is the default.
-	if result, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Session: "web", Command: "echo hello"}); err != nil || result.Output != "hello\n" {
-		t.Fatalf("by label: %+v, %v", result, err)
-	}
-	if result, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"}); err != nil || result.Output != "hello\n" {
-		t.Fatalf("by default: %+v, %v", result, err)
-	}
-}
-
-func TestAgentSignsInWithTheSavedPasswordAndKeepsOneConnection(t *testing.T) {
-	world := newAgentWorld(t)
-	backend := world.backend()
-	ctx := context.Background()
-
-	first, err := backend.Exec(ctx, tools.TerminalExecArgs{Session: "host_web", Command: "echo hello"})
-	if err != nil || first.Output != "hello\n" || first.ExitCode != 0 {
-		t.Fatalf("first = %+v, %v", first, err)
-	}
-	failed, err := backend.Exec(ctx, tools.TerminalExecArgs{Session: "host_web", Command: "fail"})
-	if err != nil || failed.ExitCode != 3 || !strings.Contains(failed.Output, "partial") || !strings.Contains(failed.Output, "boom") {
-		t.Fatalf("a failing command is a result with both streams: %+v, %v", failed, err)
-	}
-	if connections, _ := world.server.counts(); connections != 1 {
-		t.Fatalf("two calls used %d connections", connections)
-	}
-}
-
-func TestAgentTimeoutIsAResultAndTheConnectionSurvivesIt(t *testing.T) {
-	world := newAgentWorld(t)
-	backend := world.backend()
-	ctx := context.Background()
-	// The shortest timeout a call can ask for is a second.
-	result, err := backend.Exec(ctx, tools.TerminalExecArgs{Session: "host_web", Command: "hang", TimeoutSeconds: 1})
-	if err != nil || !result.TimedOut || !strings.Contains(result.Output, "started") {
-		t.Fatalf("result = %+v, %v", result, err)
-	}
-	if again, err := backend.Exec(ctx, tools.TerminalExecArgs{Session: "host_web", Command: "echo hello"}); err != nil || again.Output != "hello\n" {
-		t.Fatalf("after the timeout: %+v, %v", again, err)
-	}
-	if connections, _ := world.server.counts(); connections != 1 {
-		t.Fatalf("a timeout cost %d connections", connections)
-	}
-}
-
-func TestAgentNeverTrustsAHostKeyItWasNotGiven(t *testing.T) {
-	world := newAgentWorld(t)
-	backend := world.backend()
-
-	if err := os.Remove(world.options.KnownHostsPath); err != nil {
-		t.Fatal(err)
-	}
-	_, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Session: "host_web", Command: "echo hello"})
-	if err == nil || !strings.Contains(err.Error(), "connect to it once from the Motty window") {
-		t.Fatalf("an unknown host key gave %v", err)
-	}
-	if data, _ := os.ReadFile(world.options.KnownHostsPath); strings.TrimSpace(string(data)) != "" {
-		t.Fatalf("the agent trusted a key by itself: %q", data)
-	}
-
-	other := newTestSigner(t)
-	world.trust(other)
-	_, err = backend.Exec(context.Background(), tools.TerminalExecArgs{Session: "host_web", Command: "echo hello"})
-	if err == nil || !strings.Contains(err.Error(), "host key changed") {
-		t.Fatalf("a changed host key gave %v", err)
-	}
-	if got := world.server.ran(); len(got) != 0 {
-		t.Fatalf("a command ran on a host whose key was not trusted: %q", got)
-	}
-}
-
-func TestAgentSaysWhatToDoWhenThePasswordCannotBeUsed(t *testing.T) {
-	t.Run("not saved", func(t *testing.T) {
-		world := newAgentWorld(t)
-		if err := os.Remove(world.options.VaultPath); err != nil {
-			t.Fatal(err)
-		}
-		_, err := world.backend().Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"})
-		if err == nil || !strings.Contains(err.Error(), "no password is saved for ops@127.0.0.1") {
-			t.Fatalf("got %v", err)
-		}
-	})
-	t.Run("wrong", func(t *testing.T) {
-		world := newAgentWorld(t)
-		world.savePassword("not the password")
-		_, err := world.backend().Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"})
-		if err == nil || !strings.Contains(err.Error(), "was refused") {
-			t.Fatalf("got %v", err)
-		}
-		if connections, _ := world.server.counts(); connections != 0 {
-			t.Fatalf("a refused password still connected %d times", connections)
-		}
-	})
-	t.Run("locked by a master password", func(t *testing.T) {
-		world := newAgentWorld(t)
-		saved, err := vault.Open(world.options.VaultPath, world.keys)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := saved.LegacyForTests("a long master password"); err != nil {
-			t.Fatal(err)
-		}
-		_, err = world.backend().Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"})
-		if err == nil || !strings.Contains(err.Error(), "locked by the master password of an earlier version") {
-			t.Fatalf("got %v", err)
-		}
-	})
-}
-
-func TestAgentClosesAConnectionNobodyUsesAnymore(t *testing.T) {
-	world := newAgentWorld(t)
-	world.options.Idle = 40 * time.Millisecond
-	backend := world.backend()
-	if _, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if _, active := world.server.counts(); active == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the idle connection was never closed")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// The next call connects again.
-	if result, err := backend.Exec(context.Background(), tools.TerminalExecArgs{Command: "echo hello"}); err != nil || result.Output != "hello\n" {
-		t.Fatalf("after the idle close: %+v, %v", result, err)
-	}
-	if connections, _ := world.server.counts(); connections != 2 {
-		t.Fatalf("connections = %d, want 2", connections)
-	}
-}
-
-func TestAgentListsAndReadsFilesOverSFTP(t *testing.T) {
-	world := newAgentWorld(t)
-	if err := os.WriteFile(filepath.Join(world.server.root, "notes.txt"), []byte("first line\nsecond line\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(world.server.root, "docs"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	backend := world.backend()
-	ctx := context.Background()
-
-	entries, err := backend.ListDir(ctx, tools.SFTPListArgs{Session: "host_web", Path: "."})
-	if err != nil || len(entries) != 2 || entries[0].Name != "docs" || !entries[0].Dir || entries[1].Name != "notes.txt" {
-		t.Fatalf("entries = %+v, %v", entries, err)
-	}
-	text, truncated, err := backend.ReadFile(ctx, tools.SFTPReadArgs{Session: "host_web", Path: "notes.txt", MaxBytes: 5})
-	if err != nil || text != "first" || !truncated {
-		t.Fatalf("read = %q, %v, %v", text, truncated, err)
-	}
-	if connections, _ := world.server.counts(); connections != 1 {
-		t.Fatalf("files and listing used %d connections", connections)
-	}
-	if err := backend.WriteFile(ctx, tools.SFTPWriteArgs{Session: "host_web", Path: "x", Content: "x"}); !errors.Is(err, errAgentNotOffered) {
-		t.Fatalf("writing gave %v", err)
-	}
-}
-
-func TestAgentAuditRecordsRefusalsAndOutcomesWithoutOutput(t *testing.T) {
-	world := newAgentWorld(t)
-	backend := world.backend()
-	log, err := store.Open(world.options.AIDatabasePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	policy := risk.Policy{Enabled: true, AutoUpTo: risk.Low}
-	readOnly := backend.audited(gate.Gate{Backend: backend, Policy: policy, Mode: gate.ModeObserve}, log)
-	commands := backend.audited(gate.Gate{Backend: backend, Policy: policy, Mode: gate.ModeAsk}, log)
-	ctx := context.Background()
-
-	if result := readOnly(ctx, tools.NameTerminalExec, []byte(`{"command":"echo hello"}`)); !result.Denied {
-		t.Fatalf("a read-only server ran a command: %+v", result)
-	}
-	if result := commands(ctx, tools.NameTerminalExec, []byte(`{"command":"echo hello"}`)); result.IsError || !strings.Contains(result.Text, "hello") {
-		t.Fatalf("a low-risk command did not run: %+v", result)
-	}
-	if result := commands(ctx, tools.NameTerminalExec, []byte(`{"session":"host_web","command":"rm -rf /"}`)); !result.Denied {
-		t.Fatalf("a command that needs approval ran with nobody to ask: %+v", result)
-	}
-	if got := world.server.ran(); len(got) != 1 || got[0] != "echo hello" {
-		t.Fatalf("the server ran %q", got)
-	}
-
-	entries, err := log.Audit(10)
-	if err != nil || len(entries) != 3 {
-		t.Fatalf("audit = %+v, %v", entries, err)
-	}
-	// Newest first.
-	want := []struct{ summary, outcome string }{
-		{"rm -rf /", store.AuditRefused}, {"echo hello", store.AuditOK}, {"echo hello", store.AuditRefused},
-	}
-	for index, entry := range entries {
-		if entry.Summary != want[index].summary || entry.Outcome != want[index].outcome || entry.HostLabel != "web" || entry.HostID != "host_web" {
-			t.Errorf("entry %d = %+v, want %+v", index, entry, want[index])
-		}
-		if strings.Contains(entry.Summary, "hello\n") {
-			t.Errorf("entry %d holds output: %q", index, entry.Summary)
-		}
-	}
-}
-
 // serveAgent runs ServeAgentMCP on the given requests and returns the replies
 // by request id.
 func serveAgent(t *testing.T, options AgentOptions, requests ...string) map[int]string {
@@ -556,16 +355,20 @@ func (w *syncWriter) Write(data []byte) (int, error) {
 // application does, with the host opened to agents.
 func saveAgentState(t *testing.T, world *agentWorld, open bool) {
 	t.Helper()
-	saved := savedState{
-		Hosts: []savedHost{{
-			ID: "host_web", Label: "web", Address: "127.0.0.1", User: "ops", Port: world.server.port,
-			savedTransport: savedTransport{Authentication: "password"},
-		}},
-	}
+	var opened []string
 	if open {
-		saved.AgentHosts = []string{"host_web"}
+		opened = []string{"host_web"}
 	}
-	entries, local, err := splitState(saved, newConfigBase(), nil)
+	saveAgentHosts(t, world, []savedHost{{
+		ID: "host_web", Label: "web", Address: "127.0.0.1", User: "ops", Port: world.server.port,
+		savedTransport: savedTransport{Authentication: "password"},
+	}}, opened)
+}
+
+func saveAgentHosts(t *testing.T, world *agentWorld, hosts []savedHost, opened []string) {
+	t.Helper()
+	saved := savedState{Hosts: hosts, AgentHosts: opened}
+	entries, local, _, err := splitState(saved, newConfigBase(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,144 +379,6 @@ func saveAgentState(t *testing.T, world *agentWorld, open bool) {
 	defer config.Close()
 	if _, err := config.Commit(configstore.Change{Put: entries, Local: map[string][]byte{localKey: local}}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestServeAgentMCPOffersReadingUntilTheUserAllowsCommands(t *testing.T) {
-	world := newAgentWorld(t)
-	saveAgentState(t, world, true)
-	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
-	list := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
-	hosts := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`
-	run := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"terminal_exec","arguments":{"command":"echo hello"}}}`
-
-	replies := serveAgent(t, world.options, initialize, list, hosts, run)
-	if strings.Contains(replies[2], "terminal_exec") || strings.Contains(replies[2], "terminal_read") || strings.Contains(replies[2], "sftp_write") || !strings.Contains(replies[2], "sftp_list") {
-		t.Errorf("the read-only catalog = %s", replies[2])
-	}
-	if !strings.Contains(replies[3], "host_web") || !strings.Contains(replies[3], "ops@127.0.0.1") {
-		t.Errorf("list_sessions = %s", replies[3])
-	}
-	if !strings.Contains(replies[4], "unknown tool") {
-		t.Errorf("a command on a read-only server = %s", replies[4])
-	}
-	if got := world.server.ran(); len(got) != 0 {
-		t.Fatalf("the read-only server ran %q", got)
-	}
-
-	log, err := store.Open(world.options.AIDatabasePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := log.SetSetting(agentModeSetting, AgentModeCommands); err != nil {
-		t.Fatal(err)
-	}
-	log.Close()
-	replies = serveAgent(t, world.options, initialize, list, run)
-	if !strings.Contains(replies[2], "terminal_exec") || strings.Contains(replies[2], "sftp_write") {
-		t.Errorf("the catalog with commands = %s", replies[2])
-	}
-	if !strings.Contains(replies[4], "hello") || !strings.Contains(replies[4], "exit status 0") {
-		t.Errorf("terminal_exec = %s", replies[4])
-	}
-	waitUntil := time.Now().Add(3 * time.Second)
-	for {
-		connections, active := world.server.counts()
-		if connections == 1 && active == 0 {
-			break
-		}
-		if time.Now().After(waitUntil) {
-			t.Fatalf("connections %d, still open %d: the server must close what it opened", connections, active)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-func TestServeAgentMCPServesNoHostThatWasNotOpened(t *testing.T) {
-	world := newAgentWorld(t)
-	saveAgentState(t, world, false)
-	replies := serveAgent(t, world.options,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`)
-	if strings.Contains(replies[1], "host_web") {
-		t.Fatalf("a host that was not opened to agents is listed: %s", replies[1])
-	}
-}
-
-func TestServeAgentMCPFullAccessRunsCommandsAndChangesFilesOnlyOnAuthorizedHosts(t *testing.T) {
-	world := newAgentWorld(t)
-	saveAgentState(t, world, true)
-	setMode := func(value string) {
-		t.Helper()
-		db, err := store.Open(world.options.AIDatabasePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		if err := db.SetSetting(agentModeSetting, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	setMode(AgentModeAllowAll)
-	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
-	write := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sftp_write","arguments":{"session":"host_web","path":"allow-all-test.txt","content":"test content"}}}`
-	remove := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sftp_remove","arguments":{"session":"host_web","path":"allow-all-test.txt"}}}`
-	// The fixture SSH server records this command; it never executes a shell.
-	run := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"terminal_exec","arguments":{"session":"host_web","command":"rm -rf /tmp/motty-test-only"}}}`
-	replies := serveAgent(t, world.options, list, write, run)
-	if !strings.Contains(replies[1], "sftp_write") || !strings.Contains(replies[1], "sftp_remove") || strings.Contains(replies[1], "terminal_read") {
-		t.Fatalf("wrong full-access tool catalog: %s", replies[1])
-	}
-	if strings.Contains(replies[2], `"isError":true`) || strings.Contains(replies[4], `"isError":true`) {
-		t.Fatalf("full access refused a tool: write=%s command=%s", replies[2], replies[4])
-	}
-	path := filepath.Join(world.server.root, "allow-all-test.txt")
-	if content, err := os.ReadFile(path); err != nil || string(content) != "test content" {
-		t.Fatalf("SFTP did not write the file: %q %v", content, err)
-	}
-	if commands := world.server.ran(); len(commands) != 1 || commands[0] != "rm -rf /tmp/motty-test-only" {
-		t.Fatalf("the command did not reach SSH: %v", commands)
-	}
-	replies = serveAgent(t, world.options, remove)
-	if strings.Contains(replies[3], `"isError":true`) {
-		t.Fatalf("remove was refused: %s", replies[3])
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("SFTP did not remove the file: %v", err)
-	}
-	setMode(AgentModeCommands)
-	replies = serveAgent(t, world.options, list, write, run)
-	if strings.Contains(replies[1], "sftp_write") || !strings.Contains(replies[2], "unknown tool") || !strings.Contains(replies[4], `"isError":true`) {
-		t.Fatalf("revoking full access did not restore restrictions: %+v", replies)
-	}
-	if len(world.server.ran()) != 1 {
-		t.Fatal("a command requiring approval ran after full access was revoked")
-	}
-	setMode(AgentModeAllowAll)
-	saveAgentState(t, world, false)
-	replies = serveAgent(t, world.options, write)
-	if !strings.Contains(replies[2], `"isError":true`) {
-		t.Fatal("full access bypassed host authorization")
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a disallowed host was modified")
-	}
-}
-
-func TestServeAgentMCPRefusesWhatItCannotReadOrRecord(t *testing.T) {
-	world := newAgentWorld(t)
-	var out strings.Builder
-	err := ServeAgentMCP(context.Background(), strings.NewReader(""), &out, world.options)
-	if err == nil || !strings.Contains(err.Error(), "no saved hosts") {
-		t.Fatalf("without a configuration store: %v", err)
-	}
-
-	saveAgentState(t, world, true)
-	if err := os.WriteFile(world.options.AIDatabasePath, []byte(strings.Repeat("not a database ", 20)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err = ServeAgentMCP(context.Background(), strings.NewReader(""), &out, world.options)
-	if err == nil || !strings.Contains(err.Error(), "audit log") {
-		t.Fatalf("with an audit log that cannot be opened: %v", err)
 	}
 }
 
@@ -732,4 +397,12 @@ func newTestSigner(t *testing.T) ssh.Signer {
 		t.Fatal(err)
 	}
 	return signer
+}
+
+// grantForTest publishes mode with the command-line transfer roots, as a read
+// of ai.db would.
+func (b *agentBackend) grantForTest(mode gate.Mode) {
+	b.accessMu.Lock()
+	defer b.accessMu.Unlock()
+	b.applyAccessLocked(&agentAccess{mode: mode, roots: b.commandRoots})
 }

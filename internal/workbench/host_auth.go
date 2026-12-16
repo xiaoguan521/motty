@@ -4,7 +4,8 @@ import (
 	"strings"
 
 	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/field"
+	"github.com/vivaui/viva/gfx"
 )
 
 // hostAuth is the authentication policy of one SSH host. The zero value keeps
@@ -16,6 +17,7 @@ const (
 	authPassword
 	authPrivateKey
 	authAgent
+	authKerberos
 	authCount
 )
 
@@ -26,12 +28,20 @@ var (
 	hitDialogAuthDismiss      = tree.ID(hostAuthUiHits, "dialog-auth-dismiss")
 	hitDialogAuthItemList     = tree.Sub(hostAuthUiHits, tree.Name("dialog-auth-item"))
 	hitDialogIdentity         = tree.ID(hostAuthUiHits, "dialog-identity")
+	hitDialogAgentHelp        = tree.ID(hostAuthUiHits, "dialog-agent-help")
 	hitDialogIdentityDismiss  = tree.ID(hostAuthUiHits, "dialog-identity-dismiss")
 	hitDialogIdentityAll      = tree.ID(hostAuthUiHits, "dialog-identity-all")
 	hitDialogIdentityHelp     = tree.ID(hostAuthUiHits, "dialog-identity-help")
 	hitDialogIdentityImport   = tree.ID(hostAuthUiHits, "dialog-identity-import")
 	hitDialogIdentityItemList = tree.Sub(hostAuthUiHits, tree.Name("dialog-identity-item"))
+	// hitDialogIdentityCredList names the key identities: a saved login name and
+	// key a host can share, listed above the raw keys the key library holds.
+	hitDialogIdentityCredList = tree.Sub(hostAuthUiHits, tree.Name("dialog-identity-cred"))
 )
+
+func (authentication hostAuth) usesPassword() bool {
+	return authentication == authAutomatic || authentication == authPassword
+}
 
 func (authentication hostAuth) saved() string {
 	switch authentication {
@@ -41,6 +51,8 @@ func (authentication hostAuth) saved() string {
 		return "key"
 	case authAgent:
 		return "agent"
+	case authKerberos:
+		return "kerberos"
 	default:
 		return ""
 	}
@@ -56,6 +68,8 @@ func parseHostAuth(value string) (hostAuth, bool) {
 		return authPrivateKey, true
 	case "agent":
 		return authAgent, true
+	case "kerberos":
+		return authKerberos, true
 	default:
 		return authAutomatic, false
 	}
@@ -69,38 +83,33 @@ func (state *State) authLabel(authentication hostAuth) string {
 		return state.messages.AuthPrivateKey
 	case authAgent:
 		return state.messages.AuthAgent
+	case authKerberos:
+		return state.messages.AuthKerberos
 	default:
 		return state.messages.AuthAutomatic
 	}
 }
 
-func (state *State) paintHostAuthenticationChoice(canvas *ui.Canvas, bounds ui.Rect) {
-	editor, theme := &state.editor, state.Theme()
-	content := components.BeginField(canvas, theme, bounds).Paint(state.messages.FieldAuthentication, "", "")
-	state.rememberHostControl(hitDialogAuth, content)
-	portal := state.beginHostFormPopup(canvas, editor.authOpen)
-	defer state.endHostFormPopup(canvas, portal)
-	list := state.hostAuthListBounds(content, int(authCount))
-	selectControl := components.BeginSelect(canvas, theme, content, components.SelectOptions{
-		TriggerID: hitDialogAuth, Label: state.messages.FieldAuthentication, Value: state.authLabel(editor.auth),
-		Open: editor.authOpen, Content: list,
-		Layer: dialogLayer + 1, Scope: dialogScope, DismissID: hitDialogAuthDismiss, Viewport: state.windowRect(),
-	})
-	defer selectControl.End()
-	if editor.authOpen {
-		state.menuPlaced(list)
+// paintHostAgentHelp draws the question mark beside the authentication choice
+// that says which agent SSH Agent will use. The form has no field for a global
+// setting, so the detail stays in a hover instead of taking a row.
+func (state *State) paintHostAgentHelp(canvas *gfx.Canvas, bounds gfx.Rect) {
+	theme, m := state.Theme(), state.messages
+	layout := field.Measure(theme, bounds, field.Spec{Title: m.FieldAuthentication})
+	labelWidth := canvas.TextWidthWeight(m.FieldAuthentication, theme.Metrics.FontSizeM, gfx.WeightMedium)
+	help := gfx.Rect{
+		X: layout.Label.X + labelWidth + 6, Y: layout.Label.Y + (layout.Label.Height-16)/2,
+		Width: 16, Height: 16,
 	}
-	for authentication := authAutomatic; authentication < authCount; authentication++ {
-		selectControl.AddItem(components.SelectItem{
-			ID: hitDialogAuthItemList.At(int(authentication)), Label: state.authLabel(authentication), Selected: editor.auth == authentication,
-		})
-	}
+	state.paintHelpIcon(canvas, hitDialogAgentHelp, state.hostAgentHint(), help)
 }
 
-func (state *State) paintHostIdentityChoice(canvas *ui.Canvas, bounds ui.Rect) {
+func (state *State) paintHostIdentityChoice(canvas *gfx.Canvas, bounds gfx.Rect) {
 	editor, theme := &state.editor, state.Theme()
 	value := state.messages.AuthAllKeys
-	if editor.identity != "" {
+	if entry, ok := state.credentialByID(editor.credential); ok && entry.usesKey() {
+		value = entry.Name
+	} else if editor.identity != "" {
 		value = state.messages.AuthKeyUnavailable
 		if identity, ok := state.identityForFingerprint(editor.identity); ok {
 			value = identity.Name
@@ -109,15 +118,21 @@ func (state *State) paintHostIdentityChoice(canvas *ui.Canvas, bounds ui.Rect) {
 	content := components.BeginField(canvas, theme, bounds).Paint(state.messages.FieldIdentity, "", "")
 	if state.hostKeyNeedsPassphrase(editor.identity) && !state.hostAsksKeyPassphrase() {
 		// A question mark after the label: a line under the field would crowd the row below.
-		labelWidth := canvas.TextWidthWeight(state.messages.FieldIdentity, theme.Metrics.FontSizeM, ui.WeightMedium)
+		labelWidth := canvas.TextWidthWeight(state.messages.FieldIdentity, theme.Metrics.FontSizeM, gfx.WeightMedium)
 		titleHeight := content.Y - bounds.Y - theme.Metrics.GapItem/2
 		state.paintHelpIcon(canvas, hitDialogIdentityHelp, state.messages.KeyPassphraseHostHint,
-			ui.Rect{X: bounds.X + labelWidth + 6, Y: bounds.Y + (titleHeight-16)/2, Width: 16, Height: 16})
+			gfx.Rect{X: bounds.X + labelWidth + 6, Y: bounds.Y + (titleHeight-16)/2, Width: 16, Height: 16})
 	}
 	state.rememberHostControl(hitDialogIdentity, content)
 	portal := state.beginHostFormPopup(canvas, editor.identityOpen)
 	defer state.endHostFormPopup(canvas, portal)
-	rows := min(len(state.identities)+2, 6)
+	keyIdentities := 0
+	for _, entry := range state.credentials {
+		if entry.usesKey() {
+			keyIdentities++
+		}
+	}
+	rows := min(len(state.identities)+keyIdentities+2, 8)
 	list := state.hostAuthListBounds(content, rows)
 	var scroll *components.MenuScroll
 	if editor.identityOpen {
@@ -131,53 +146,48 @@ func (state *State) paintHostIdentityChoice(canvas *ui.Canvas, bounds ui.Rect) {
 	})
 	defer selectControl.End()
 	selectControl.AddItem(components.SelectItem{
-		ID: hitDialogIdentityAll, Label: state.messages.AuthAllKeys, Selected: editor.identity == "",
+		ID: hitDialogIdentityAll, Label: state.messages.AuthAllKeys, Selected: editor.credential == "" && editor.identity == "",
 	})
+	// Key identities first: they bring a login name and a key the user named,
+	// where a raw key only pins the key and leaves the login to the host.
+	for index, entry := range state.credentials {
+		if !entry.usesKey() {
+			continue
+		}
+		_, keyKnown := state.identityForFingerprint(entry.Key)
+		selectControl.AddItem(components.SelectItem{
+			ID: hitDialogIdentityCredList.At(index), Label: entry.Name,
+			Selected: entry.ID == editor.credential, Disabled: !keyKnown,
+		})
+	}
 	for _, identity := range state.identities {
 		selectControl.AddItem(components.SelectItem{
 			ID: hitDialogIdentityItemList.At(int(identity.ID)), Label: identity.Name,
 			// A key whose fingerprint is unknown until it is unlocked (an encrypted
 			// PKCS#8 or old PEM file) cannot be told apart from "any key" here.
-			Selected: identity.Fingerprint != "" && editor.identity == identity.Fingerprint,
+			Selected: editor.credential == "" && identity.Fingerprint != "" && editor.identity == identity.Fingerprint,
 			Disabled: identity.Error != "" || identity.Fingerprint == "",
 		})
 	}
 	selectControl.AddItem(components.SelectItem{ID: hitDialogIdentityImport, Label: state.messages.AuthImportKey})
 }
 
-func (state *State) hostAuthListBounds(content ui.Rect, rows int) ui.Rect {
-	height := float32(8 + max(rows, 1)*32)
-	top := content.Y + content.Height + 4
-	window := state.windowRect()
-	if top+height > window.Y+window.Height-8 {
-		top = content.Y - height - 4
-	}
-	return ui.Rect{X: content.X, Y: top, Width: content.Width, Height: height}
+func (state *State) hostAuthListBounds(content gfx.Rect, rows int) gfx.Rect {
+	list, _ := components.PlaceOverlay(content, gfx.Size{Width: content.Width, Height: float32(8 + max(rows, 1)*32)}, state.windowRect(),
+		components.OverlayPlacement{Side: components.OverlayBottom, Align: components.OverlayAlignStart, SideOffset: 4, Margin: 8, Fit: true})
+	return list
 }
 
-func (state *State) clickHostAuthentication(id ui.ID) bool {
+func (state *State) clickHostAuthentication(id gfx.ID) bool {
 	editor := &state.editor
 	switch {
-	case id == hitDialogAuth:
-		editor.authOpen = !editor.authOpen
-		editor.identityOpen = false
-	case id == hitDialogAuthDismiss:
-		editor.authOpen = false
-	case id.Scope() == hitDialogAuthItemList:
-		authentication := hostAuth(item(id))
-		if authentication >= authCount {
-			return false
-		}
-		editor.auth = authentication
-		editor.authOpen = false
-		editor.identityOpen = false
 	case id == hitDialogIdentity:
 		editor.identityOpen = !editor.identityOpen
-		editor.authOpen = false
+		editor.authOpen, editor.credentialOpen = false, false
 	case id == hitDialogIdentityDismiss:
 		editor.identityOpen = false
 	case id == hitDialogIdentityAll:
-		editor.identity = ""
+		editor.identity, editor.credential = "", ""
 		editor.identityOpen = false
 	case id == hitDialogIdentityImport:
 		before := len(state.identities)
@@ -187,6 +197,21 @@ func (state *State) clickHostAuthentication(id ui.ID) bool {
 				editor.identity = identity.Fingerprint
 			}
 		}
+		editor.credential = ""
+		editor.identityOpen = false
+	case id.Scope() == hitDialogIdentityCredList:
+		index := item(id)
+		if index < 0 || index >= len(state.credentials) {
+			return false
+		}
+		entry := state.credentials[index]
+		if !entry.usesKey() {
+			return false
+		}
+		if _, ok := state.identityForFingerprint(entry.Key); !ok {
+			return false
+		}
+		editor.credential, editor.identity = entry.ID, entry.Key
 		editor.identityOpen = false
 	case id.Scope() == hitDialogIdentityItemList:
 		identity, ok := state.identityByID(uint32(item(id)))
@@ -194,6 +219,7 @@ func (state *State) clickHostAuthentication(id ui.ID) bool {
 			return false
 		}
 		editor.identity = identity.Fingerprint
+		editor.credential = ""
 		editor.identityOpen = false
 	default:
 		return false
@@ -208,7 +234,7 @@ func (state *State) clickHostAuthentication(id ui.ID) bool {
 // passphrase.
 func (state *State) hostKeyNeedsPassphrase(fingerprint string) bool {
 	for _, identity := range state.identities {
-		if identity.Error == "" && identity.Encrypted && (fingerprint == "" || identity.Fingerprint == fingerprint) {
+		if identity.Error == "" && identity.Encrypted && !identity.SecurityKey && (fingerprint == "" || identity.Fingerprint == fingerprint) {
 			return true
 		}
 	}

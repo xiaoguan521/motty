@@ -102,7 +102,9 @@ func (proxy *Proxy) Configured() bool {
 	case ProxySOCKS5, ProxyHTTPConnect:
 		return proxy.Address != ""
 	case ProxyCommand:
-		return proxy.Command != ""
+		// An invalid command must still route through DialAs to report its
+		// error, even if the saved command line was empty.
+		return proxy.Command != "" || proxy.Err != nil
 	}
 	return false
 }
@@ -129,7 +131,7 @@ func (proxy *Proxy) DialAs(ctx context.Context, timeout time.Duration, address, 
 	if proxy.Kind == ProxyCommand {
 		return proxy.dialCommand(ctx, host, port, user)
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := tcpDialer(timeout)
 	socket, err := dialer.DialContext(ctx, "tcp", proxy.Address)
 	if err != nil {
 		return nil, fmt.Errorf("connect to the proxy %s: %w", proxy.Address, err)

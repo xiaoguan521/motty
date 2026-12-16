@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ type memoryKeystore struct {
 	items       map[[2]string][]byte
 	unavailable bool
 	denied      bool
+	full        bool
 	loads       int
 }
 
@@ -31,6 +33,9 @@ func (store *memoryKeystore) Store(service, account string, secret []byte) error
 	}
 	if store.denied {
 		return ErrKeystoreDenied
+	}
+	if store.full {
+		return ErrKeystoreFull
 	}
 	if store.items == nil {
 		store.items = make(map[[2]string][]byte)
@@ -116,6 +121,56 @@ func TestASavedSecretComesBackAfterTheFileIsOpenedAgain(t *testing.T) {
 	}
 	if again.Len() != 1 || again.NeedsConversion() {
 		t.Fatalf("Len %d, needs conversion %v", again.Len(), again.NeedsConversion())
+	}
+}
+
+func TestApplyWithCommitFailureRestoresCiphertextWithoutTombstones(t *testing.T) {
+	vault, path := openVault(t, &memoryKeystore{})
+	stamp := 0
+	vault.SetStamper(func() (string, error) { stamp++; return fmt.Sprintf("%04d", stamp), nil })
+	if err := vault.Set("remote", "untouched"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := vault.Export()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("config commit failed")
+	if err := vault.ApplyWithCommit([]Change{{Name: "new", Value: "secret"}}, func() error { return failed }); !errors.Is(err, failed) {
+		t.Fatalf("commit returned %v", err)
+	}
+	after, err := vault.Export()
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("vault rollback changed synced records: before=%v after=%v err=%v", before, after, err)
+	}
+	reopened, err := Open(path, vault.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := reopened.Get("new"); err != nil || found {
+		t.Fatalf("new secret remained after rollback: found=%v err=%v", found, err)
+	}
+}
+
+func TestApplyMissingWithCommitKeepsConcurrentWinner(t *testing.T) {
+	vault, _ := openVault(t, &memoryKeystore{})
+	if _, found, err := vault.Get("host"); err != nil || found {
+		t.Fatal("host must start without a secret")
+	}
+	if err := vault.Set("host", "other-window"); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := vault.ApplyMissingWithCommit([]Change{{Name: "host", Value: "imported"}}, func(count int) error {
+		if count != 0 {
+			t.Fatalf("applied %d despite a concurrent winner", count)
+		}
+		return nil
+	})
+	if err != nil || applied != 0 {
+		t.Fatalf("applied=%d err=%v", applied, err)
+	}
+	if value, found, err := vault.Get("host"); err != nil || !found || value != "other-window" {
+		t.Fatal("concurrent secret was overwritten")
 	}
 }
 
@@ -471,6 +526,93 @@ func TestExportStampsSecretsSavedBeforeStampsExisted(t *testing.T) {
 	}
 }
 
+func TestWriteRefusesAFileItCouldNotReadBack(t *testing.T) {
+	vault, path := openVault(t, &memoryKeystore{})
+	if err := vault.Set("keep", "value"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = vault.Set("huge", strings.Repeat("x", maxFileSize))
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Set of a value that overflows the file = %v, want ErrTooLarge", err)
+	}
+	if _, found, err := vault.Get("huge"); err != nil || found {
+		t.Fatalf("the refused secret was kept: found=%v err=%v", found, err)
+	}
+	if got, found, err := vault.Get("keep"); err != nil || !found || got != "value" {
+		t.Fatalf("the refused write changed what was saved: %q found=%v err=%v", got, found, err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("the refused write changed the file: %d then %d bytes", before.Size(), after.Size())
+	}
+	if _, err := Open(path, vault.keys); err != nil {
+		t.Fatalf("the file a refused write left does not open: %v", err)
+	}
+}
+
+func TestMergeRefusesAWholeMergeThatWouldNotFit(t *testing.T) {
+	vault, path := openVault(t, &memoryKeystore{})
+	vault.SetStamper(func() (string, error) { return "s0001", nil })
+	if err := vault.Set("keep", "value"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := vault.Merge([]Secret{{Name: "huge", Value: strings.Repeat("x", maxFileSize), Stamp: "s0002"}})
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Merge that overflows the file = %v, want ErrTooLarge", err)
+	}
+	secrets := mustExport(t, vault)
+	if len(secrets) != 1 || secrets[0].Name != "keep" {
+		t.Fatalf("a refused merge changed the vault: %+v", secrets)
+	}
+	if _, err := Open(path, vault.keys); err != nil {
+		t.Fatalf("the file a refused merge left does not open: %v", err)
+	}
+}
+
+func TestRecordCountsAreNotALimit(t *testing.T) {
+	vault, path := openVault(t, &memoryKeystore{})
+	if err := vault.Set("first", "value"); err != nil {
+		t.Fatal(err)
+	}
+	// A vault this size is about a third of what maxFileSize holds, so it fits;
+	// its live secrets and its tombstones are both past the counts that used to
+	// refuse a save.
+	records := append([]record(nil), vault.file.Records...)
+	for i := 0; i < 4500; i++ {
+		live := plainRecord{Name: fmt.Sprintf("host:%d:password", i), Value: "pw", Stamp: "s0001"}
+		sealed, err := seal(vault.key, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tomb := plainRecord{Name: fmt.Sprintf("host:old-%d:password", i), Deleted: true, Stamp: "s0001"}
+		gravestone, err := seal(vault.key, tomb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, sealed, gravestone)
+	}
+	if err := vault.write(records); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Set("one-more", "pw"); err != nil {
+		t.Fatalf("a vault with %d records refused another secret: %v", len(records), err)
+	}
+	reopened, err := Open(path, vault.keys)
+	if err != nil {
+		t.Fatalf("the file with %d records does not open: %v", len(records), err)
+	}
+	if got, found, err := reopened.Get("one-more"); err != nil || !found || got != "pw" {
+		t.Fatalf("the secret saved last = %q found=%v err=%v", got, found, err)
+	}
+}
+
 func TestPruneDropsOnlyOldTombstones(t *testing.T) {
 	vault, _, _ := stampedVault(t)
 	vault.Set("a", "alpha") // s0001
@@ -647,6 +789,68 @@ func TestTheSystemStoreComesFirstAndARefusalIsNeverAnsweredWithAFile(t *testing.
 	}
 }
 
+// xorSealer stands in for the system's user-bound sealing: what it writes is not
+// the key, and only it opens it again.
+type xorSealer struct{}
+
+func (xorSealer) Seal(data []byte) ([]byte, error) { return xorSealed(data), nil }
+func (xorSealer) Open(sealed []byte) ([]byte, error) {
+	return xorSealed(sealed), nil
+}
+
+func xorSealed(data []byte) []byte {
+	out := make([]byte, len(data))
+	for i, b := range data {
+		out[i] = b ^ 0x5a
+	}
+	return out
+}
+
+// Issue #2258: a Credential Manager filled by other programs refuses even a
+// 32-byte key. The key then goes to the sealed overflow file, never to the plain
+// one, and opens again after a restart; without an overflow the full store is
+// reported.
+func TestAFullSystemStoreSendsTheKeyToTheSealedFile(t *testing.T) {
+	dir := t.TempDir()
+	plainPath, sealedPath := filepath.Join(dir, "vault.key"), filepath.Join(dir, "vault.key.protected")
+	vaultPath := filepath.Join(dir, "vault.json")
+	keys := FallbackKeystore{
+		System:   &memoryKeystore{full: true},
+		Overflow: SealedFileKeystore{Path: sealedPath, Sealer: xorSealer{}},
+		File:     FileKeystore{Path: plainPath},
+	}
+	vault, err := Open(vaultPath, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Set("a", "alpha"); err != nil {
+		t.Fatalf("Set with the system store full = %v", err)
+	}
+	if _, err := os.Stat(plainPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a full store was answered with the plain key file")
+	}
+	key, err := keys.Load(KeyService, KeyAccount)
+	if err != nil || len(key) != keySize {
+		t.Fatalf("the sealed file holds %d bytes, %v", len(key), err)
+	}
+	if data, _ := os.ReadFile(sealedPath); bytes.Contains(data, []byte(hex.EncodeToString(key))) {
+		t.Fatal("the overflow file holds the key unsealed")
+	}
+	again, err := Open(vaultPath, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := again.Get("a"); err != nil || !found || got != "alpha" {
+		t.Fatalf("after a restart = %q, %v, %v", got, found, err)
+	}
+
+	without := FallbackKeystore{System: &memoryKeystore{full: true}, File: FileKeystore{Path: filepath.Join(dir, "other.key")}}
+	other, _ := Open(filepath.Join(dir, "other.json"), without)
+	if err := other.Set("a", "alpha"); !errors.Is(err, ErrKeystoreFull) {
+		t.Fatalf("Set with a full store and no overflow = %v", err)
+	}
+}
+
 func TestAPortableKeyFileTravelsWithTheVault(t *testing.T) {
 	dir := t.TempDir()
 	vault, _ := Open(filepath.Join(dir, "vault.json"), FileKeystore{Path: filepath.Join(dir, "vault.key")})
@@ -669,5 +873,46 @@ func TestAPortableKeyFileTravelsWithTheVault(t *testing.T) {
 	}
 	if got, found, err := elsewhere.Get("a"); err != nil || !found || got != "alpha" {
 		t.Fatalf("on another computer = %q, %v, %v", got, found, err)
+	}
+}
+
+func TestRevisionTracksOnlyTheLiveEncryptedRecord(t *testing.T) {
+	v, _ := openVault(t, &memoryKeystore{})
+	revision := func(name string) [32]byte {
+		t.Helper()
+		got, err := v.Revision(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	absent := revision("first")
+	for _, name := range []string{"first", "second"} {
+		if err := v.Set(name, "same"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := revision("first")
+	if first == absent || first == revision("second") {
+		t.Fatal("independent secrets must have distinct revisions")
+	}
+	if err := v.Set("first", "same"); err != nil {
+		t.Fatal(err)
+	}
+	if first != revision("first") {
+		t.Fatal("unchanged record got a new revision")
+	}
+	if err := v.Set("first", "changed"); err != nil {
+		t.Fatal(err)
+	}
+	if first == revision("first") {
+		t.Fatal("changed record kept the same revision")
+	}
+	v.SetStamper(func() (string, error) { return "2", nil })
+	if err := v.Delete("first"); err != nil {
+		t.Fatal(err)
+	}
+	if revision("first") != absent {
+		t.Fatal("tombstone counted as a saved secret")
 	}
 }

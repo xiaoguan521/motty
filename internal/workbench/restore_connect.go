@@ -1,7 +1,7 @@
 package workbench
 
 import (
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 	"motty/internal/sessionlog"
 	"motty/internal/sshconn"
 )
@@ -63,14 +63,12 @@ func (state *State) connectRestoredSessions() {
 	if state.restoreConnect == restoreConnectOff {
 		return
 	}
-	// "Active" means what is in front: every pane of the active tab, not just the
-	// focused one, since a split tab shows them all.
+	// A startup local tab may already be in front. Restore every pane of the
+	// tab that was active when the window was saved.
 	var visible map[uint32]bool
 	if state.restoreConnect == restoreConnectActive {
-		workspaceID := state.deck.ActiveWorkspace()
-		panes := state.deck.Panes(workspaceID, nil)
-		visible = make(map[uint32]bool, len(panes)+1)
-		visible[state.activeSessionID] = true
+		panes := state.deck.Panes(state.savedActiveWorkspace, nil)
+		visible = make(map[uint32]bool, len(panes))
 		for _, pane := range panes {
 			visible[uint32(pane.SessionID)] = true
 		}
@@ -84,12 +82,15 @@ func (state *State) connectRestoredSessions() {
 		if visible != nil && !visible[session.ID] {
 			continue
 		}
-		if dialed == maxAutoRestoreConnections {
-			break
+		if dialed == maxAutoRestoreConnections && !state.canJoinRestoringTab(session) {
+			continue
 		}
-		state.reconnect(session)
+		// Mark the origin before dialing: a local shell can succeed synchronously.
 		session.autoRestore = true
-		dialed++
+		state.reconnect(session)
+		if session.waitingFor == nil && !session.shared {
+			dialed++
+		}
 	}
 }
 
@@ -113,15 +114,21 @@ func (state *State) abandonRestoredConnect(session *Session) {
 		state.closeModal()
 	}
 	session.conn = nil
+	session.sudoCommands, session.sudoPassword = false, ""
 	session.term = nil
 	session.restored = true
 	session.autoRestore = false
 	session.phase = sshconn.PhaseClosed
 	session.attempt = 0
+	session.round = 0
+	session.prompt = 0
+	session.exchange, session.seenExchange, session.factorAccepted = 0, 0, false
+	session.passwordSaveChoice = false
 	session.busy = false
 	session.tone = toneBusy // the zero tone, as a freshly restored tab has
 	session.stage, session.since, session.finished = stageConnect, 0, 0
 	session.err = nil
+	session.agentErr = nil
 	session.restoreNote = state.messages.SessionRestoreNeedsYou
 	state.status = state.messages.StatusReadyIdle
 }
@@ -136,27 +143,28 @@ func (state *State) setRestoreConnectPolicy(policy restoreConnectPolicy) bool {
 
 // restoredPageKey lets Enter bring a restored tab back from its page. Nothing on
 // that page has the keyboard (it has no terminal yet), so the key is the page's.
-func (state *State) restoredPageKey(event ui.KeyEvent) (ui.EventResult, bool) {
-	if event.Key != ui.KeyEnter || event.Repeat || state.modal != modalNone || state.activeSection != sectionTerminal {
-		return ui.EventResult{}, false
+func (state *State) restoredPageKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
+	if event.Key != gfx.KeyEnter || event.Repeat || state.modal != modalNone || state.activeSection != sectionTerminal {
+		return gfx.EventResult{}, false
 	}
 	// Choosing a tab leaves the keyboard on that tab, and a live terminal takes it
 	// from there by itself. This page has nothing to take it with, so Enter on the
 	// tab that is already showing it means the page's one action.
 	if !event.Target.IsZero() && event.Target != hitTabList.At(int(state.deck.ActiveWorkspace())) {
-		return ui.EventResult{}, false
+		return gfx.EventResult{}, false
 	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
 	if !ok || !session.restored || session.term != nil {
-		return ui.EventResult{}, false
+		return gfx.EventResult{}, false
 	}
 	state.reconnect(session)
-	return ui.EventResult{Handled: true, Repaint: true}, true
+	return gfx.EventResult{Handled: true, Repaint: true}, true
 }
 
-// shareConnectionsPolicy is whether a new tab on a host that another tab of the
-// window is already connected to borrows that connection. It is the zero value,
-// on: a second shell then needs no handshake, no host-key check and no password.
+// shareConnectionsPolicy is whether a split borrows the connection of the pane
+// it repeats. It is the zero value, on: the second shell then needs no
+// handshake, no host-key check and no password. Cross-tab reuse is a separate
+// choice on each SSH host.
 type shareConnectionsPolicy uint8
 
 const (

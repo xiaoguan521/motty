@@ -5,14 +5,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/ui"
-	"motty/internal/workbench/icons"
+	"motty/internal/i18n"
 )
 
 var (
-	hitDashboardGroupFilter  = tree.ID(dashboardHits, "group-filter")
-	hitDashboardGroupDismiss = tree.ID(dashboardHits, "group-dismiss")
 	hitDashboardSelectedOnly = tree.ID(dashboardHits, "selected-only")
 	hitDashboardGroupList    = tree.Sub(dashboardHits, tree.Name("group-option"))
 )
@@ -22,6 +19,154 @@ type dashboardPickerGroup struct {
 	total   int
 	hosts   []Host
 	missing []int
+}
+
+// dashboardPickerRow is one row of the virtual host list: a group header, or up
+// to a row's worth of the group's cards, either saved hosts or selections that
+// no longer name an eligible host (their places in the selection).
+type dashboardPickerRow struct {
+	header  string // the group's title, when the row heads a section
+	hosts   []Host
+	missing []int
+}
+
+// dashboardPickerKey is everything the picker's rows are made of. The picker
+// compares it on each paint and rebuilds its rows only when it changed, so an
+// unchanged repaint over a catalog of thousands groups and filters nothing.
+type dashboardPickerKey struct {
+	hosts, selection uint64 // fingerprints of the fields read from each host, and of the selection
+	count, selected  int
+	query, group     string
+	groupFilter      bool
+	selectedOnly     bool
+	columns          int
+	language         i18n.Language
+}
+
+// filter reports whether two keys show different hosts by the user's choice of
+// filter, which takes the list back to its top; a change of selection or of the
+// catalog keeps the place.
+func (key dashboardPickerKey) filter(other dashboardPickerKey) bool {
+	return key.query != other.query || key.group != other.group || key.groupFilter != other.groupFilter || key.selectedOnly != other.selectedOnly
+}
+
+// dashboardPicker is the host picker's virtual list and the rows it shows. The
+// list declares only the rows on screen, so a catalog of thousands of hosts
+// lays out and paints a screenful of cards rather than all of them. A group's
+// header stays at the top of the list while its cards scroll under it, so the
+// user always sees which group the cards on screen belong to.
+type dashboardPicker struct {
+	list     ui.ListState
+	listInit bool
+	rows     []dashboardPickerRow
+	key      dashboardPickerKey
+	ready    bool
+	// chosen holds the selection as a set, for the cards' checks.
+	chosen map[string]bool
+	// total and shown count the hosts in the picker and those the filters
+	// leave; matches and matchesChosen count the saved hosts the filters
+	// leave and how many of them are selected, for the select-all checkbox.
+	total, shown, matches, matchesChosen int
+}
+
+// pickerHash is an FNV-1a fingerprint.
+type pickerHash uint64
+
+func newPickerHash() pickerHash { return 14695981039346656037 }
+
+func (hash *pickerHash) text(value string) {
+	for i := 0; i < len(value); i++ {
+		*hash = (*hash ^ pickerHash(value[i])) * 1099511628211
+	}
+	// 0xff never occurs in UTF-8, so it ends one string unambiguously.
+	*hash = (*hash ^ 0xff) * 1099511628211
+}
+
+func (hash *pickerHash) number(value uint32) {
+	for shift := 0; shift < 32; shift += 8 {
+		*hash = (*hash ^ pickerHash(byte(value>>shift))) * 1099511628211
+	}
+}
+
+// dashboardPickerKey fingerprints the fields of each host the picker groups,
+// filters and draws by, the selection and the filters.
+func (s *State) dashboardPickerKey(columns int) dashboardPickerKey {
+	e := &s.dashboard.editor
+	hosts := newPickerHash()
+	for index := range s.hosts {
+		h := &s.hosts[index]
+		eligible := uint32(0)
+		if dashboardHostEligible(*h) {
+			eligible = 1
+		}
+		hosts.number(h.ID)
+		hosts.number(eligible)
+		hosts.text(h.CatalogID)
+		hosts.text(h.Label)
+		hosts.text(h.Address)
+		hosts.text(h.User)
+		hosts.text(h.Group)
+		hosts.text(h.Tags)
+		hosts.text(h.Color)
+	}
+	selection := newPickerHash()
+	for _, id := range e.selected {
+		selection.text(id)
+	}
+	return dashboardPickerKey{
+		hosts: uint64(hosts), selection: uint64(selection),
+		count: len(s.hosts), selected: len(e.selected),
+		query:        strings.ToLower(strings.TrimSpace(e.query.String())),
+		group:        e.group,
+		groupFilter:  e.groupFilter,
+		selectedOnly: e.selectedOnly,
+		columns:      columns,
+		language:     s.language,
+	}
+}
+
+// ensureDashboardPicker rebuilds the picker's rows, counts and selection set
+// when what they are made of changed since the last paint. A change of filter
+// returns the list to its top.
+func (s *State) ensureDashboardPicker(columns int) {
+	e := &s.dashboard.editor
+	p := &e.picker
+	key := s.dashboardPickerKey(columns)
+	if p.ready && p.key == key {
+		return
+	}
+	if p.ready && p.key.filter(key) {
+		e.scroll = 0
+	}
+	groups, total, shown := s.dashboardPickerGroups()
+	if p.chosen == nil {
+		p.chosen = make(map[string]bool, len(e.selected))
+	}
+	clear(p.chosen)
+	for _, id := range e.selected {
+		p.chosen[id] = true
+	}
+	p.matches, p.matchesChosen = 0, 0
+	rows := p.rows[:0]
+	for _, group := range groups {
+		rows = append(rows, dashboardPickerRow{
+			header: fmt.Sprintf("%s  %d / %d", s.dashboardGroupLabel(group.name), len(group.hosts)+len(group.missing), group.total),
+		})
+		for i := 0; i < len(group.hosts); i += columns {
+			rows = append(rows, dashboardPickerRow{hosts: group.hosts[i:min(i+columns, len(group.hosts))]})
+		}
+		for i := 0; i < len(group.missing); i += columns {
+			rows = append(rows, dashboardPickerRow{missing: group.missing[i:min(i+columns, len(group.missing))]})
+		}
+		for _, host := range group.hosts {
+			p.matches++
+			if p.chosen[host.CatalogID] {
+				p.matchesChosen++
+			}
+		}
+	}
+	p.rows, p.total, p.shown = rows, total, shown
+	p.key, p.ready = key, true
 }
 
 // Filtering changes only the displayed catalog; the selection and its order
@@ -98,80 +243,9 @@ func dashboardPickerColumns(width float32) int {
 	return max(1, min(3, int((width+8)/218)))
 }
 
-func dashboardPickerHeight(groups []dashboardPickerGroup, columns int) float32 {
-	var height float32
-	for _, g := range groups {
-		rows := (len(g.hosts) + len(g.missing) + columns - 1) / columns
-		height += 28 + float32(rows)*44
-	}
-	return max(0, height-8)
-}
-
 func (s *State) dashboardGroupLabel(name string) string {
 	if name == "" {
 		return s.messages.Dashboard.Ungrouped
 	}
 	return name
-}
-
-func (s *State) paintDashboardPickerFilters(c *ui.Canvas, b ui.Rect) {
-	e, m, theme := &s.dashboard.editor, s.messages.Dashboard, s.Theme()
-	groupW, toggleW := min(float32(170), b.Width*.29), float32(82)
-	searchW := max(80, b.Width-groupW-toggleW-16)
-	search := ui.Rect{X: b.X, Y: b.Y, Width: searchW, Height: 34}
-	components.PaintInputGroup(c, theme, search, components.InputGroupSnapshot{ID: hitDashboardHostQuery, Label: m.HostSearch, Placeholder: m.HostSearch, Value: e.query.String(), NativeEditing: c.Focused() == hitDashboardHostQuery && e.query.String() != "", InlineStart: components.InputGroupSlot{Kind: components.InputGroupSlotIcon, Icon: icons.Search}})
-	trigger := ui.Rect{X: b.X + searchW + 8, Y: b.Y, Width: groupW, Height: 34}
-	value := m.AllGroups
-	if e.groupFilter {
-		value = s.dashboardGroupLabel(e.group)
-	}
-	list := s.hostAuthListBounds(trigger, min(8, len(e.groups)+1))
-	list.Width = max(220, list.Width)
-	selectControl := components.BeginSelect(c, theme, trigger, components.SelectOptions{TriggerID: hitDashboardGroupFilter, Label: m.GroupFilter, Value: value, Open: e.groupOpen, Content: list, Layer: dialogLayer + 1, Scope: dialogScope, DismissID: hitDashboardGroupDismiss, Viewport: s.windowRect(), Scroll: s.selectScroll(e.groupOpen, hitDashboardGroupDismiss)})
-	selectControl.AddItem(components.SelectItem{ID: hitDashboardGroupList.At(0), Label: m.AllGroups, Selected: !e.groupFilter})
-	for i, group := range e.groups {
-		selectControl.AddItem(components.SelectItem{ID: hitDashboardGroupList.At(i + 1), Label: s.dashboardGroupLabel(group), Selected: e.groupFilter && group == e.group})
-	}
-	if e.groupOpen {
-		s.menuPlaced(selectControl.ContentBounds())
-	}
-	selectControl.End()
-	components.BeginToggle(c, theme, hitDashboardSelectedOnly, ui.Rect{X: trigger.X + trigger.Width + 8, Y: b.Y, Width: toggleW, Height: 34}, e.selectedOnly).Outline(m.SelectedOnly)
-}
-
-func (s *State) paintDashboardPickerGroups(c *ui.Canvas, geo components.ScrollAreaGeometry, groups []dashboardPickerGroup, columns int) {
-	e, theme := &s.dashboard.editor, s.Theme()
-	width := geo.Viewport.Width - 12
-	cardW := (width - float32(columns-1)*8) / float32(columns)
-	y := geo.Content.Y
-	for _, group := range groups {
-		name := s.dashboardGroupLabel(group.name)
-		n := len(group.hosts) + len(group.missing)
-		if y+28 > geo.Viewport.Y && y < geo.Viewport.Y+geo.Viewport.Height {
-			c.DrawIcon(lucideIcons[iconFolderOpen], ui.Rect{X: geo.Content.X + 2, Y: y + 6, Width: 14, Height: 14}, theme.MutedForeground)
-			monitorLabel(c, fmt.Sprintf("%s  %d / %d", name, n, group.total), ui.Rect{X: geo.Content.X + 24, Y: y, Width: width - 24, Height: 26}, 12, theme.MutedForeground, ui.WeightMedium)
-		}
-		y += 28
-		for i := 0; i < n; i++ {
-			box := ui.Rect{X: geo.Content.X + float32(i%columns)*(cardW+8), Y: y + float32(i/columns)*44, Width: cardW, Height: 36}
-			if box.Y+box.Height < geo.Viewport.Y || box.Y > geo.Viewport.Y+geo.Viewport.Height {
-				continue
-			}
-			if i < len(group.hosts) {
-				h := group.hosts[i]
-				s.paintDashboardHostChoice(c, h, box, hitDashboardHostList.At(int(h.ID)), slices.Contains(e.selected, h.CatalogID), false)
-			} else {
-				index := group.missing[i-len(group.hosts)]
-				host, exists := s.dashboardHost(e.selected[index])
-				if !exists {
-					host = Host{Label: s.messages.Dashboard.Missing, Address: e.selected[index]}
-				}
-				s.paintDashboardHostChoice(c, host, box, hitDashboardMissingList.At(index), true, true)
-			}
-		}
-		y += float32((n+columns-1)/columns) * 44
-	}
-	if len(groups) == 0 {
-		components.Empty(c, theme, geo.Viewport, components.EmptyData{Title: s.messages.KnownHostsNoMatches})
-	}
 }

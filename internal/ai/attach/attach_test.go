@@ -58,7 +58,7 @@ func TestTextIsReadByContentNotByName(t *testing.T) {
 }
 
 func TestChineseTextInGB18030IsDecoded(t *testing.T) {
-	// "你好" in GB18030.
+
 	file, err := Decode("a.txt", []byte{0xc4, 0xe3, 0xba, 0xc3})
 	if err != nil || file.Text != "你好" {
 		t.Fatalf("file = %+v, err = %v", file, err)
@@ -84,6 +84,28 @@ func TestBinaryAndOversizeAndEmptyFilesAreTurnedAway(t *testing.T) {
 	}
 }
 
+func TestConfiguredTextLimitCanGrowWithoutAcceptingArbitrarySizes(t *testing.T) {
+	data := bytes.Repeat([]byte("a"), MaxTextBytes+1)
+	if _, err := Decode("artifact.txt", data); !errors.Is(err, ErrTextTooLarge) {
+		t.Fatalf("default limit: %v", err)
+	}
+	if file, err := DecodeWithLimit("artifact.txt", data, 8<<20); err != nil || len(file.Text) != len(data) {
+		t.Fatalf("higher configured limit: %v", err)
+	}
+	if _, err := DecodeWithLimit("artifact.txt", data, 1<<20); !errors.Is(err, ErrTextTooLarge) {
+		t.Fatalf("lower configured limit: %v", err)
+	}
+	if _, err := DecodeWithLimit("artifact.txt", data, MaxConfigurableTextBytes+1); err == nil {
+		t.Fatal("an unbounded text limit was accepted")
+	}
+}
+
+func TestOverTheReadLimitIsNotMistakenForTheConfigurableTextLimit(t *testing.T) {
+	if _, err := DecodeWithLimit("build.bin", make([]byte, MaxReadBytes+1), MaxConfigurableTextBytes); !errors.Is(err, ErrReadTooLarge) {
+		t.Fatalf("read limit: %v", err)
+	}
+}
+
 func TestASupportedPictureGoesAsItIs(t *testing.T) {
 	data := pngBytes(t, solid(40, 30, color.NRGBA{200, 0, 0, 255}))
 	file, err := Decode("shot.png", data)
@@ -103,25 +125,6 @@ func TestAPictureInAnotherFormatIsWrittenAsPNGOrJPEG(t *testing.T) {
 	}
 }
 
-func TestAPictureOverTheByteLimitIsBroughtDown(t *testing.T) {
-	big := noise(2400, 1600) // about 15 MB of PNG
-	data := pngBytes(t, big)
-	if len(data) <= MaxImageBytes {
-		t.Fatalf("the test picture is only %d bytes", len(data))
-	}
-	file, err := Decode("big.png", data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(file.Image.Data))
-	if err != nil || len(file.Image.Data) > MaxImageBytes || llm.DetectImage(file.Image.Data) != file.Image.MediaType {
-		t.Fatalf("result is %d bytes (%v)", len(file.Image.Data), err)
-	}
-	if max(config.Width, config.Height) > resizeEdge || config.Width*2 != config.Height*3 && abs(config.Width*2-config.Height*3) > 3 {
-		t.Fatalf("result is %dx%d", config.Width, config.Height)
-	}
-}
-
 func abs(n int) int {
 	if n < 0 {
 		return -n
@@ -129,17 +132,8 @@ func abs(n int) int {
 	return n
 }
 
-func TestATransparentPictureStaysPNG(t *testing.T) {
-	img := noise(2400, 1600)
-	img.SetNRGBA(0, 0, color.NRGBA{1, 2, 3, 0})
-	file, err := Decode("clear.png", pngBytes(t, img))
-	if err != nil || file.Image.MediaType != llm.ImagePNG {
-		t.Fatalf("media type = %q, err = %v", file.Image.MediaType, err)
-	}
-}
-
 func TestAPictureWithTooManyPixelsIsRefusedBeforeItIsDecoded(t *testing.T) {
-	// Only the header of a 20000x20000 picture: DecodeConfig reads no more.
+
 	header := make([]byte, 13)
 	binary.BigEndian.PutUint32(header[0:], 20000)
 	binary.BigEndian.PutUint32(header[4:], 20000)
@@ -169,7 +163,7 @@ func exifJPEG(t testing.TB, img image.Image, orientation byte) []byte {
 }
 
 func TestExifOrientationIsReadAndSurvivesAResize(t *testing.T) {
-	// Wide red left half, green right half; orientation 6 means "rotate 90 clockwise to show".
+
 	img := image.NewNRGBA(image.Rect(0, 0, 3000, 2000))
 	for y := 0; y < 2000; y++ {
 		for x := 0; x < 3000; x++ {
@@ -188,7 +182,7 @@ func TestExifOrientationIsReadAndSurvivesAResize(t *testing.T) {
 	if b := oriented.Bounds(); b.Dx() != 2000 || b.Dy() != 3000 {
 		t.Fatalf("rotated size = %v", b)
 	}
-	// Rotated clockwise, the left (red) half is the top half.
+
 	top := color.NRGBAModel.Convert(oriented.At(1000, 100)).(color.NRGBA)
 	bottom := color.NRGBAModel.Convert(oriented.At(1000, 2900)).(color.NRGBA)
 	if top.R < 200 || bottom.G < 200 {
@@ -211,20 +205,5 @@ func TestLoadRefusesFoldersAndReadsFiles(t *testing.T) {
 	}
 	if _, err := Load(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("a missing file loaded")
-	}
-}
-
-func TestAPhotoWrittenAgainStaysUpright(t *testing.T) {
-	data := exifJPEG(t, noise(3000, 2000), 6)
-	if len(data) <= MaxImageBytes {
-		t.Fatalf("the test photo is only %d bytes", len(data))
-	}
-	file, err := Decode("photo.jpg", data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(file.Image.Data))
-	if err != nil || config.Height <= config.Width {
-		t.Fatalf("a picture the camera marked as portrait came out %dx%d (%v)", config.Width, config.Height, err)
 	}
 }

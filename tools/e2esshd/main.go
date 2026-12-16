@@ -71,14 +71,40 @@ func main() {
 		}
 		allowedTargets = append(allowedTargets, directTarget{requested: target, dial: target})
 	}
+	// The banner says which server the client thinks it talks to. The default
+	// names no real implementation, so the client keeps its shell-integration
+	// probes to itself; a test that needs them (path completion reads the
+	// shell's own directory) can claim an OpenSSH banner for one run.
+	banner := os.Getenv("E2ESSHD_BANNER")
+	if banner == "" {
+		banner = "SSH-2.0-GopE2E"
+	}
 	config := &ssh.ServerConfig{
-		ServerVersion: "SSH-2.0-GopE2E",
+		ServerVersion: banner,
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if bytes.Equal(key.Marshal(), fixture.publicKey.Marshal()) || certs.acceptKey(key) {
+			// Under E2E_USER_CERT=1 only the certificate the fixture signed is
+			// accepted, so a client that falls back to the bare key fails: that
+			// is what proves the certificate was the credential.
+			accepted := certs.acceptKey(key)
+			if certs.userCert == nil && bytes.Equal(key.Marshal(), fixture.publicKey.Marshal()) {
+				accepted = true
+			}
+			if accepted {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("denied")
 		},
+	}
+	// E2ESSHD_KEX restricts key exchange to a comma-separated list, so a test
+	// can stand in for a server that only offers one, old or unusual KEX.
+	if kex := os.Getenv("E2ESSHD_KEX"); kex != "" {
+		config.KeyExchanges = strings.Split(kex, ",")
+	}
+	// E2ESSHD_CIPHERS restricts the ciphers to a comma-separated list, so a test
+	// can stand in for a server that offers only one cipher the client keeps out
+	// of its default offer.
+	if ciphers := os.Getenv("E2ESSHD_CIPHERS"); ciphers != "" {
+		config.Ciphers = strings.Split(ciphers, ",")
 	}
 	keyOnly := certs.userCert != nil || len(certs.extraKeys) > 0
 	if keyOnly {
@@ -97,6 +123,34 @@ func main() {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("denied")
+		}
+	} else if os.Getenv("E2ESSHD_KBI") == "menu" {
+		// A bastion's second factor: the password is accepted as a partial
+		// success, then keyboard-interactive asks which factor to use with a
+		// menu above its "Option> " line and, after "1", for the code.
+		config.PasswordCallback = func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			if string(password) != "secret" {
+				return nil, fmt.Errorf("denied")
+			}
+			return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+				KeyboardInteractiveCallback: func(meta ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+					choice, err := challenge("", "", []string{"1. OTP\n2. EMAIL\nOption> "}, []bool{true})
+					if err != nil {
+						return nil, err
+					}
+					if len(choice) != 1 || strings.TrimSpace(choice[0]) != "1" {
+						return nil, fmt.Errorf("denied")
+					}
+					code, err := challenge("", "", []string{"[OTP Code]: "}, []bool{true})
+					if err != nil {
+						return nil, err
+					}
+					if len(code) == 1 && code[0] == "123456" {
+						return nil, nil
+					}
+					return nil, fmt.Errorf("denied")
+				},
+			}}
 		}
 	} else if os.Getenv("E2ESSHD_KBI") == "1" {
 		// A PAM-style round: the account password and a one-time code are two
@@ -152,15 +206,65 @@ func main() {
 				return
 			}
 			defer conn.Close()
+			// One line per authenticated transport, so a check can count how
+			// many connections the client made and which tabs shared one.
+			log.Printf("connection user=%s from=%s", conn.User(), conn.RemoteAddr())
 			remoteForwards := newRemoteForwardSet(conn)
 			defer remoteForwards.Close()
 			go remoteForwards.Serve(requests)
+			// E2E_ONE_SESSION=1 serves one session channel per connection: the
+			// first channel claims the transport, and a later one is refused as
+			// an embedded SSH server that binds a connection to its first
+			// service does. Motty must then carry the files on a connection of
+			// their own.
+			oneSession := os.Getenv("E2E_ONE_SESSION") == "1"
+			usedSession := false
+			// E2E_SFTP_STALL_ON_SHELL=1 accepts a later session channel on a
+			// transport that already runs a shell and then leaves it waiting,
+			// answering none of its requests. It stands in for an access
+			// appliance that binds a connection to its first session and holds
+			// a later one instead of refusing it, so a client that reads the
+			// files over the shell's transport would wait forever. A client
+			// must give up on that transport and use a connection of its own.
+			stallOnShell := os.Getenv("E2E_SFTP_STALL_ON_SHELL") == "1"
+			sessions := 0
+			login := &loginMessage{text: os.Getenv("E2E_LOGIN_MESSAGE")}
+			// E2E_BASTION_ASSETS=alpha[,beta] turns every shell into a bastion's
+			// asset menu: the first shell asks for an asset, and every later
+			// shell on the same transport starts in it. A tab that borrows
+			// another tab's transport therefore skips the menu.
+			var bastion *bastionState
+			if assets := os.Getenv("E2E_BASTION_ASSETS"); assets != "" {
+				bastion = newBastionState(strings.Split(assets, ","), conn)
+			}
 			for newChannel := range channels {
 				switch newChannel.ChannelType() {
 				case "session":
+					if oneSession && usedSession {
+						log.Printf("session-refused %s", newChannel.ChannelType())
+						newChannel.Reject(ssh.Prohibited, "open failed")
+						continue
+					}
+					if stallOnShell && sessions > 0 {
+						channel, reqs, err := newChannel.Accept()
+						if err == nil {
+							log.Printf("session stalled")
+							go func() {
+								defer channel.Close()
+								for range reqs {
+								}
+							}()
+						}
+						continue
+					}
 					channel, reqs, err := newChannel.Accept()
 					if err == nil {
-						go serve(conn, fixture.sftpRoot, channel, reqs)
+						sessions++
+						usedSession = oneSession
+						if bastion != nil {
+							bastion.sessionOpened()
+						}
+						go serve(conn, fixture.sftpRoot, login, bastion, channel, reqs)
 					}
 				case "direct-tcpip":
 					if os.Getenv("E2E_NO_DIRECT") == "1" {
@@ -169,7 +273,8 @@ func main() {
 						newChannel.Reject(ssh.Prohibited, "administratively prohibited")
 						continue
 					}
-					target, err := allowedDirectTarget(newChannel.ExtraData(), allowedTargets...)
+					targets := append(remoteForwards.directTargets(), allowedTargets...)
+					target, err := allowedDirectTarget(newChannel.ExtraData(), targets...)
 					if err != nil {
 						newChannel.Reject(ssh.Prohibited, err.Error())
 						continue
@@ -287,18 +392,19 @@ func serveEcho(connection net.Conn) {
 	}
 }
 
-func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-chan *ssh.Request) {
+func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bastionState, channel ssh.Channel, requests <-chan *ssh.Request) {
 	user := sshConn.User()
 	defer channel.Close()
 	x11 := newX11Relay(sshConn)
 	defer x11.Close()
 	var (
-		term       = "xterm"
-		cols, rows = 80, 24
-		env        []string
-		ptmx       *os.File
-		once       sync.Once
-		ptyAsked   bool
+		term                    = "xterm"
+		cols, rows              = 80, 24
+		pixelWidth, pixelHeight int
+		env                     []string
+		ptmx                    *os.File
+		once                    sync.Once
+		ptyAsked                bool
 	)
 	for request := range requests {
 		switch request.Type {
@@ -316,6 +422,7 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 			}
 			ssh.Unmarshal(request.Payload, &payload)
 			term, cols, rows = payload.Term, int(payload.Columns), int(payload.Rows)
+			pixelWidth, pixelHeight = int(payload.Width), int(payload.Height)
 			ptyAsked = true
 			request.Reply(true, nil)
 		case "x11-req":
@@ -328,10 +435,18 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 			var payload struct{ Columns, Rows, Width, Height uint32 }
 			ssh.Unmarshal(request.Payload, &payload)
 			if ptmx != nil {
-				pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(payload.Columns), Rows: uint16(payload.Rows)})
+				pty.Setsize(ptmx, &pty.Winsize{
+					Cols: uint16(payload.Columns), Rows: uint16(payload.Rows),
+					X: uint16(payload.Width), Y: uint16(payload.Height),
+				})
 			}
 		case "shell":
 			request.Reply(true, nil)
+			login.show(channel, "shell")
+			if bastion != nil {
+				go serveBastion(channel, bastion)
+				continue
+			}
 			if os.Getenv("E2E_SFTP_ONLY") == "1" {
 				// An account restricted to SFTP: the shell request is accepted, the
 				// session says so and ends with a failure status.
@@ -339,6 +454,12 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 				channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
 				channel.Close()
 				return
+			}
+			if os.Getenv("E2E_DEVICE_CLI") == "1" {
+				// A network device: the shell request starts its command line,
+				// which is not a shell.
+				go serveDeviceCLI(channel)
+				continue
 			}
 			once.Do(func() {
 				command := exec.Command("/bin/bash", "--noprofile", "--norc", "-i")
@@ -353,7 +474,7 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 					command.Dir = os.TempDir()
 				}
 				var err error
-				ptmx, err = pty.StartWithSize(command, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+				ptmx, err = pty.StartWithSize(command, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows), X: uint16(pixelWidth), Y: uint16(pixelHeight)})
 				if err != nil {
 					fmt.Fprintf(channel, "cannot start shell: %v\r\n", err)
 					channel.Close()
@@ -380,6 +501,7 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 				request.Reply(false, nil)
 				continue
 			}
+			login.discard("exec")
 			if scpOnlyEnabled() {
 				// A server without SFTP: only the scp programs and their helper commands.
 				if _, allowed := scpCommand(sftpRoot, payload.Command); !allowed {
@@ -392,6 +514,14 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 				return
 			}
 			ok := isStatsCommand(payload.Command)
+			if !ok && os.Getenv("E2E_HANG_EXEC") == "1" {
+				// A server whose commands are accepted and never answered, for
+				// watching a client give up on a probe of its own: the session
+				// must be left open rather than closed while the command runs.
+				request.Reply(true, nil)
+				log.Printf("hang-exec %q", payload.Command)
+				select {}
+			}
 			if !ok && os.Getenv("E2E_ALLOW_EXEC") == "1" {
 				// Opt-in, for checks of features that run a command on the server (such as
 				// extracting an archive). The fixture already hands out a full shell on
@@ -408,7 +538,7 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 					command.Env = append(command.Env, x11.Env()...)
 					command.Dir = os.TempDir()
 					var err error
-					ptmx, err = pty.StartWithSize(command, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+					ptmx, err = pty.StartWithSize(command, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows), X: uint16(pixelWidth), Y: uint16(pixelHeight)})
 					if err != nil {
 						fmt.Fprintf(channel, "cannot start command: %v\r\n", err)
 						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
@@ -416,20 +546,29 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 						return
 					}
 					go func() { io.Copy(ptmx, channel) }()
-					io.Copy(channel, ptmx)
-					status := uint32(0)
-					if err := command.Wait(); err != nil {
-						status = 1
-						var exit *exec.ExitError
-						if errors.As(err, &exit) {
-							status = uint32(exit.ExitCode())
+					// The output copy runs beside the request loop, as it does for
+					// a plain shell: an sshd keeps answering window-change while
+					// the command owns the pty, and the client's startup shim is
+					// the shell it resizes.
+					go func() {
+						io.Copy(channel, ptmx)
+						status := uint32(0)
+						if err := command.Wait(); err != nil {
+							status = 1
+							var exit *exec.ExitError
+							if errors.As(err, &exit) {
+								status = uint32(exit.ExitCode())
+							}
 						}
-					}
-					channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
-					channel.Close()
-					return
+						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+						channel.Close()
+					}()
+					continue
 				}
-				command.Stdout, command.Stderr = channel, channel
+				// The client's integration upload sends the script on stdin; a
+				// real sshd hands it to the command. Without the channel here the
+				// upload only creates an empty file and integration silently fails.
+				command.Stdin, command.Stdout, command.Stderr = channel, channel, channel
 				status := uint32(0)
 				if err := command.Run(); err != nil {
 					status = 1
@@ -470,13 +609,37 @@ func serve(sshConn ssh.Conn, sftpRoot string, channel ssh.Channel, requests <-ch
 				request.Reply(false, nil)
 				continue
 			}
+			// E2E_MAX_SFTP=n refuses an SFTP subsystem while n are open, as a server
+			// whose MaxSessions is that small does.
+			if !sftpSessionAllowed() {
+				log.Printf("sftp subsystem refused")
+				request.Reply(false, nil)
+				continue
+			}
 			request.Reply(true, nil)
-			server, err := sftp.NewServer(channel, sftp.WithServerWorkingDirectory(sftpRoot))
+			login.discard("subsystem")
+			log.Printf("sftp subsystem opened")
+			if legacyNamesEnabled() {
+				serveLegacyNames(channel)
+				sftpSessionDone()
+				log.Printf("sftp subsystem closed")
+				return
+			}
+			server, err := sftp.NewServer(channel, sftp.WithServerWorkingDirectory(bastionSFTPRoot(sftpRoot, bastion)))
 			if err != nil {
+				sftpSessionDone()
 				return
 			}
 			_ = server.Serve()
+			if os.Getenv("E2E_SFTP_HOLD") == "1" {
+				// The client has ended its input, and the channel's end never
+				// reaches it: what a client sees of a link that stalled.
+				log.Printf("sftp subsystem held open")
+				_ = sshConn.Wait()
+			}
 			_ = server.Close()
+			sftpSessionDone()
+			log.Printf("sftp subsystem closed")
 			return
 		default:
 			request.Reply(strings.HasPrefix(request.Type, "x-"), nil)
@@ -499,7 +662,12 @@ func gpuProbe(command string) string {
 	if begin < 0 || end < begin {
 		return ""
 	}
-	return command[begin:end] + "\ngpu_probe\n"
+	probe := command[begin:end]
+	if strings.HasPrefix(command, "exec /bin/sh -c '") {
+		// The monitor sent the script as a quoted shell argument.
+		probe = strings.ReplaceAll(probe, `'\''`, "'")
+	}
+	return probe + "\ngpu_probe\n"
 }
 
 // statsReading is the counters of a server that is 37.5% busy, uses 3 of 8 GiB
@@ -537,6 +705,40 @@ func prepareFixture() (fixture, error) {
 			return fail(err)
 		}
 	}
+	// E2E_BASTION_SFTP=1 gives the bastion's own file system and each asset its
+	// own directory, so a client that opens SFTP behind the user's back on a
+	// second connection lands in the bastion's directory instead of the asset's
+	// (see bastionSFTPRoot).
+	if os.Getenv("E2E_BASTION_SFTP") == "1" {
+		bastionFiles := map[string]string{
+			filepath.Join("bastion", "bastion-only.txt"): "this is the bastion's own file system\n",
+		}
+		for _, asset := range strings.Split(os.Getenv("E2E_BASTION_ASSETS"), ",") {
+			asset = strings.TrimSpace(asset)
+			if asset == "" {
+				continue
+			}
+			bastionFiles[filepath.Join(asset, asset+"-only.txt")] = "this is asset " + asset + "\n"
+		}
+		for name, content := range bastionFiles {
+			target := filepath.Join(sftpRoot, name)
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return fail(err)
+			}
+			if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	// A document window's preview bound only shows on a file larger than it, so
+	// a test asks for one instead of the fixture carrying 20 MiB every run.
+	if mib, err := strconv.Atoi(os.Getenv("E2ESSHD_LARGE_TEXT_MIB")); err == nil && mib > 0 {
+		line := []byte("0123456789abcdef\n")
+		data := bytes.Repeat(line, (mib<<20)/len(line)+1)[:mib<<20]
+		if err := os.WriteFile(filepath.Join(sftpRoot, "large-preview.txt"), data, 0o644); err != nil {
+			return fail(err)
+		}
+	}
 	_, clientPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return fail(err)
@@ -554,4 +756,37 @@ func prepareFixture() (fixture, error) {
 		return fail(err)
 	}
 	return fixture{root: root, sftpRoot: sftpRoot, identityPath: identityPath, publicKey: clientSigner.PublicKey()}, nil
+}
+
+// loginMessage is the message sshd prints at login (PAM's MOTD, last login),
+// set with E2E_LOGIN_MESSAGE. As in OpenSSH it belongs to the connection, not
+// to a session: the first session that starts a program takes it, and only a
+// shell request shows it. A command or a subsystem (SFTP) that starts first
+// drops it for every later session, so a client that opens one before its
+// shell loses the user's login banner.
+type loginMessage struct {
+	text string
+	once sync.Once
+}
+
+// show prints the message to the session that took it, when that session is a
+// shell and the fixture has a message to give.
+func (message *loginMessage) show(channel ssh.Channel, kind string) {
+	message.once.Do(func() {
+		if message.text == "" {
+			return
+		}
+		log.Printf("login-message shown to %s", kind)
+		fmt.Fprint(channel, strings.ReplaceAll(message.text, `\n`, "\r\n")+"\r\n")
+	})
+}
+
+// discard is the first session being a command or a subsystem: the message is
+// gone and nothing displays it.
+func (message *loginMessage) discard(kind string) {
+	message.once.Do(func() {
+		if message.text != "" {
+			log.Printf("login-message dropped by %s", kind)
+		}
+	})
 }

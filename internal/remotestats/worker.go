@@ -13,7 +13,19 @@ const (
 	// script can slow; later ones are a second apart.
 	firstReadingTimeout = 10 * time.Second
 	readingTimeout      = 5 * time.Second
+	// linuxProbeBudget is the longest one Linux sample can spend in GPU probes:
+	// the script runs the NVIDIA query, its compute-process query and the ROCm
+	// fallback one after another, and a host under load can make each wait for
+	// its entire timeout. A sample that long is still a live command making
+	// progress, so the watchdog must allow for it on top of the interval.
+	linuxProbeBudget = time.Duration(2*gpuQueryTimeoutSeconds+gpuProcessTimeoutSeconds) * time.Second
 )
+
+// linuxWatchdog returns the first-reading and per-reading watchdog deadlines
+// for the Linux sampler, which sleeps interval between samples.
+func linuxWatchdog(interval time.Duration) (first, next time.Duration) {
+	return firstReadingTimeout + linuxProbeBudget, interval + readingTimeout + linuxProbeBudget
+}
 
 // Result is one completed sample. An error is terminal for the worker so a
 // refused or unsupported command is never retried in the background.
@@ -31,6 +43,9 @@ const (
 	kindPOSIX commandKind = iota
 	kindWindows
 	kindDarwin
+	// kindDevice samples a network device's console through a command line of
+	// its own: no shell command and no streamed line protocol.
+	kindDevice
 )
 
 // Worker owns one goroutine and one remote command only while the user has
@@ -45,6 +60,11 @@ type Worker struct {
 	close   sync.Once
 	command string
 	kind    commandKind
+	metrics Metrics
+	// A device console samples through a command line of its own rather than a
+	// command session; opener and vendor are set only for that kind.
+	opener ConsoleOpener
+	vendor DeviceVendor
 	// now is the receiver's clock, which times the macOS interface counters.
 	now func() time.Time
 }
@@ -52,7 +72,8 @@ type Worker struct {
 // Start begins sampling immediately. It is intentionally the constructor:
 // merely opening a connection creates no worker, timer, or remote command.
 func Start(runner Runner, notify func()) *Worker {
-	return start(runner, notify, firstReadingTimeout, readingTimeout)
+	first, next := linuxWatchdog(time.Second)
+	return start(runner, notify, first, next)
 }
 
 func start(runner Runner, notify func(), first, next time.Duration) *Worker {
@@ -61,16 +82,25 @@ func start(runner Runner, notify func(), first, next time.Duration) *Worker {
 
 // StartWithInterval changes the remote sampling interval without adding a
 // second timer or SSH stream. The initial quarter-second warmup stays fast.
-func StartWithInterval(runner Runner, notify func(), seconds int) *Worker {
+// Optional metrics remove disabled probes; omitted metrics keep all probes.
+func StartWithInterval(runner Runner, notify func(), seconds int, selected ...Metrics) *Worker {
 	if !validInterval(seconds) {
 		seconds = 2
 	}
 	script := strings.TrimSuffix(command, "sleep 1\ndone") + "sleep " + strconv.Itoa(seconds) + "\ndone"
-	return startCommand(runner, notify, firstReadingTimeout, time.Duration(seconds)*time.Second+readingTimeout, script, kindPOSIX)
+	if len(selected) > 0 {
+		script = selectedLinux(script, selection(selected))
+	}
+	first, next := linuxWatchdog(time.Duration(seconds) * time.Second)
+	return startCommand(runner, notify, first, next, script, kindPOSIX, selected...)
 }
 
-func startCommand(runner Runner, notify func(), first, next time.Duration, script string, kind commandKind) *Worker {
+func startCommand(runner Runner, notify func(), first, next time.Duration, script string, kind commandKind, selected ...Metrics) *Worker {
+	if kind == kindPOSIX {
+		script = linuxShellCommand(script)
+	}
 	worker := newWorker(runner, notify, script, kind)
+	worker.metrics = selection(selected)
 	go worker.run(first, next)
 	return worker
 }
@@ -78,7 +108,7 @@ func startCommand(runner Runner, notify func(), first, next time.Duration, scrip
 func newWorker(runner Runner, notify func(), script string, kind commandKind) *Worker {
 	ctx, cancel := context.WithCancel(context.Background())
 	worker := &Worker{
-		runner: runner, notify: notify, ctx: ctx, cancel: cancel, command: script, kind: kind, now: time.Now,
+		runner: runner, notify: notify, ctx: ctx, cancel: cancel, command: script, kind: kind, metrics: AllMetrics, now: time.Now,
 		results: make(chan Result, 1), done: make(chan struct{}),
 	}
 	return worker
@@ -115,6 +145,7 @@ func (worker *Worker) run(first, next time.Duration) {
 		have                 bool
 		fault                error
 		pending              []GPU // the GPU lines that came before the counters line they belong to
+		pendingGPUProcesses  []GPUProcess
 		primary              string
 		previousPrimary      string
 		cores, previousCores []coreCounters
@@ -123,6 +154,7 @@ func (worker *Worker) run(first, next time.Duration) {
 		darwinPrevious       darwinReading
 		darwinAt             time.Time
 		darwinHave           bool
+		darwinGPUs           []GPU
 	)
 	limit := maxLineBytes
 	if worker.kind == kindWindows {
@@ -149,7 +181,9 @@ func (worker *Worker) run(first, next time.Duration) {
 			at := worker.now()
 			watchdog.Reset(next)
 			if darwinHave && !reading.warm {
-				worker.publish(Result{Sample: darwinSample(darwinPrevious, reading, at.Sub(darwinAt))})
+				sample := darwinSample(darwinPrevious, reading, at.Sub(darwinAt))
+				sample.GPUs = darwinGPUs
+				worker.publish(Result{Sample: sample})
 			}
 			darwinPrevious, darwinAt, darwinHave = reading, at, true
 			return true
@@ -185,7 +219,16 @@ func (worker *Worker) run(first, next time.Duration) {
 			return true
 		}
 		if isGPULine(line) {
-			pending = parseGPULine(pending, line)
+			text := strings.TrimSpace(string(line))
+			if strings.HasPrefix(text, gpuDarwinPrefix) {
+				darwinGPUs = parseGPULine(darwinGPUs, line)
+			} else if strings.HasPrefix(text, gpuNvidiaProcessPrefix) {
+				if process, ok := parseNvidiaProcess(text[len(gpuNvidiaProcessPrefix):]); ok && len(pendingGPUProcesses) < MaxGPUs*MaxGPUProcesses {
+					pendingGPUProcesses = append(pendingGPUProcesses, process)
+				}
+			} else {
+				pending = parseGPULine(pending, line)
+			}
 			return true
 		}
 		current, err := parse(line)
@@ -196,7 +239,7 @@ func (worker *Worker) run(first, next time.Duration) {
 		watchdog.Reset(next)
 		if have {
 			if reading, ok := sample(previous, current); ok {
-				reading.GPUs = pending
+				reading.GPUs = attachNvidiaProcesses(pending, pendingGPUProcesses)
 				reading.Cores = coreUsage(previousCores, cores)
 				reading.NetworkInterface = primary
 				if primary != previousPrimary {
@@ -211,6 +254,7 @@ func (worker *Worker) run(first, next time.Duration) {
 		previousCores = cores
 		cores = nil
 		pending = nil
+		pendingGPUProcesses = nil
 		primary = ""
 		return true
 	})
@@ -240,6 +284,11 @@ func isClosed(done <-chan struct{}) bool {
 // publish keeps the newest result in the one-slot channel. The worker is its
 // only sender, so after dropping an unread result the send cannot block.
 func (worker *Worker) publish(result Result) {
+	result.Sample = worker.metrics.FilterSample(result.Sample)
+	if result.Details != nil {
+		d := worker.metrics.FilterDetails(*result.Details)
+		result.Details = &d
+	}
 	for {
 		select {
 		case worker.results <- result:

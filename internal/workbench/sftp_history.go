@@ -1,10 +1,12 @@
 package workbench
 
 import (
+	"path"
+	"path/filepath"
 	"slices"
 
 	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 )
@@ -15,9 +17,9 @@ var (
 	hitSFTPHistoryBack       = tree.ID(sftpHits, "history-back")
 	hitSFTPHistoryForward    = tree.ID(sftpHits, "history-forward")
 	sftpRecentHits           = tree.Sub(sftpHits, tree.Name("recent"))
-	sftpWindowHistoryBack    = [2]ui.ID{tree.ID(sftpWindowLocal, "history-back"), tree.ID(sftpWindowRemote, "history-back")}
-	sftpWindowHistoryForward = [2]ui.ID{tree.ID(sftpWindowLocal, "history-forward"), tree.ID(sftpWindowRemote, "history-forward")}
-	sftpWindowRecentHits     = [2]ui.Scope{tree.Sub(sftpWindowLocal, tree.Name("recent")), tree.Sub(sftpWindowRemote, tree.Name("recent"))}
+	sftpWindowHistoryBack    = [2]gfx.ID{tree.ID(sftpWindowLocal, "history-back"), tree.ID(sftpWindowRemote, "history-back")}
+	sftpWindowHistoryForward = [2]gfx.ID{tree.ID(sftpWindowLocal, "history-forward"), tree.ID(sftpWindowRemote, "history-forward")}
+	sftpWindowRecentHits     = [2]gfx.Scope{tree.Sub(sftpWindowLocal, tree.Name("recent")), tree.Sub(sftpWindowRemote, tree.Name("recent"))}
 )
 
 type sftpPlace struct {
@@ -40,6 +42,25 @@ type sftpHistory struct {
 type sftpSavedHistory struct {
 	history sftpHistory
 	path    string
+	// endpoint is the session address the folders were browsed on. A host whose
+	// address, user or port changed while its tab stayed open connects somewhere
+	// else, and the old server's folders are not the new one's to restore.
+	endpoint string
+}
+
+// savedHistoryFor returns the history that belongs to the endpoint this session
+// is about to browse. A record made on another endpoint reads as empty.
+func savedHistoryFor(session *Session) [2]sftpSavedHistory {
+	if session == nil {
+		return [2]sftpSavedHistory{}
+	}
+	saved := session.fileHistory
+	for side := range saved {
+		if saved[side].endpoint != session.Address {
+			saved[side] = sftpSavedHistory{}
+		}
+	}
+	return saved
 }
 
 func (view *sftpView) saveHistory() [2]sftpSavedHistory {
@@ -63,6 +84,7 @@ const (
 	sftpNavigationPassive sftpNavigationKind = iota
 	sftpNavigationManual
 	sftpNavigationHistory
+	sftpNavigationRefresh
 )
 
 // A listing owns this value from request to accepted rows, including cache,
@@ -72,6 +94,15 @@ type sftpNavigation struct {
 	path  string
 	kind  sftpNavigationKind
 	index int
+	// reveal is the entry to select when this navigation lands: it belongs to
+	// the navigation that was started for it, not to the folder, so a reading
+	// of another folder arriving first, or this one failing, neither spends
+	// nor keeps it.
+	reveal sftpReveal
+	// parentEntry is the directory just left on manual navigation to its parent.
+	parentEntry string
+	// deleteFallback is the deletion's parent if a refreshed descendant vanished.
+	deleteFallback string
 }
 
 func (state *State) beginSFTPNavigation(view *sftpView, local bool, directory string, kind sftpNavigationKind, index int) sftpNavigation {
@@ -81,8 +112,21 @@ func (state *State) beginSFTPNavigation(view *sftpView, local bool, directory st
 	if local {
 		folder = &view.lfolder
 	}
+	nav.reveal, folder.reveal = folder.reveal, sftpReveal{}
+	if kind == sftpNavigationManual && nav.reveal.dir == "" && folder.path != "" {
+		clean, dir, base := path.Clean, path.Dir, path.Base
+		if local {
+			// WSL's local pane uses Windows paths, including UNC paths.
+			clean, dir, base = filepath.Clean, filepath.Dir, filepath.Base
+		}
+		current := clean(folder.path)
+		if parent := dir(current); parent != current && parent == directory {
+			nav.parentEntry = base(current)
+		}
+	}
 	folder.navigation = nav
 	if !local {
+		view.rename = nil
 		view.remoteSeq++
 		view.preparingID = 0
 		view.preparingPath, view.followUpPath, view.followUpEntries = "", "", nil
@@ -121,6 +165,7 @@ func (history *sftpHistory) touch(directory string) {
 
 // Called only after acceptance guards, before replacing the outgoing rows.
 func (folder *sftpFolder) acceptNavigation(directory string, nav sftpNavigation) (sftpPlace, bool) {
+	folder.stopSizeCalculation()
 	h := &folder.history
 	if folder.path == "" && len(h.entries) > 0 && h.entries[h.cursor].path == directory && nav.kind == sftpNavigationPassive {
 		folder.navigation = sftpNavigation{}
@@ -130,6 +175,9 @@ func (folder *sftpFolder) acceptNavigation(directory string, nav sftpNavigation)
 		h.entries[h.cursor].place = folder.place()
 	}
 	folder.navigation = sftpNavigation{}
+	if nav.kind == sftpNavigationRefresh && folder.path == directory {
+		return folder.place(), true
+	}
 	if len(h.entries) == 0 {
 		h.entries = append(h.entries, sftpVisit{path: directory})
 		h.touch(directory)
@@ -169,10 +217,12 @@ func (folder *sftpFolder) restorePlace(place sftpPlace) {
 		_, folder.rows[i].selected = selected[folder.rows[i].entry.Name]
 		folder.rows[i].cells[0] = sftpSelectionCell(folder.rows[i].selected)
 	}
+	folder.listNeedsSeed = true
+	folder.listPendingFirst = folder.first
 	folder.rememberSelection()
 }
 
-func (state *State) finishSFTPNavigation(view *sftpView, local bool, place sftpPlace, restore bool) {
+func (state *State) finishSFTPNavigation(view *sftpView, local bool, place sftpPlace, restore bool, nav sftpNavigation) {
 	folder := &view.sftpFolder
 	if local {
 		folder = &view.lfolder
@@ -180,13 +230,21 @@ func (state *State) finishSFTPNavigation(view *sftpView, local bool, place sftpP
 	if restore {
 		folder.restorePlace(place)
 	}
-	if w := view.detached; w != nil {
-		side := sideIndex(local)
-		// Same-path refresh keeps its precise offset; navigation restores a place.
-		if restore || w.shownPaths[side] != folder.path {
-			w.ui.offset[side] = float32(folder.first) * sftpRowHeight
+	if landed, found := folder.applyReveal(nav.reveal); landed {
+		view.revealed = sftpRevealed{sftpReveal: nav.reveal, found: found, local: local}
+	} else if nav.parentEntry != "" {
+		// A removed or hidden directory is normal here; leave it unselected.
+		folder.applyReveal(sftpReveal{dir: nav.path, name: nav.parentEntry})
+	}
+	if w := view.detached; w != nil && view.paneTab != nil {
+		tab := view.paneTab
+		if restore || tab.shownPath != folder.path {
+			tab.offset = float32(folder.first) * sftpRowHeight
+			if side, ok := w.sideOfTab(tab); ok && w.activeTabOn(side) == tab {
+				w.ui.offset[side] = tab.offset
+			}
 		}
-		w.shownPaths[side] = folder.path
+		tab.shownPath = folder.path
 	}
 }
 
@@ -206,8 +264,15 @@ func (state *State) sftpNavigationReady(view *sftpView, local bool) bool {
 	if view == nil || view.dialog != sftpDialogNone || view.editPath != "" {
 		return false
 	}
-	if w := view.detached; w != nil && (w.closed || w.closeConfirm || w.bookmark.open || w.browse.pending != nil || w.externalConflict != 0 || local && w.pendingLocal != "" || !local && !w.connected()) {
-		return false
+	if w := view.detached; w != nil {
+		if w.closed || w.closeConfirm || w.sudoSFTPOpen || view.bookmark.open || w.browse.pending != nil || w.externalConflict != 0 {
+			return false
+		}
+		if tab := view.paneTab; tab != nil {
+			if tab.closed || (local && tab.pendingLocal != "") || (!local && !tab.connected()) {
+				return false
+			}
+		}
 	}
 	if local {
 		return view.lfolder.navigation.id == 0
@@ -253,26 +318,28 @@ func (state *State) navigateSFTPRecent(view *sftpView, local bool, index int) bo
 }
 
 func (state *State) navigateSFTPFolder(view *sftpView, local bool, directory string, kind sftpNavigationKind, index int) {
-	if w := view.detached; w != nil {
+	if w := view.detached; w != nil && view.paneTab != nil {
 		w.cancelDrag()
-		w.activeLocal, view.local = local, local
-		w.startBrowseNavigationHistory(local, directory, kind, index)
+		if side, ok := w.sideOfTab(view.paneTab); ok {
+			w.setActiveSide(side)
+		}
+		w.startBrowseNavigationForTab(view.paneTab, directory, kind, index)
 		return
 	}
 	if local {
-		_ = state.listLocalNavigation(view, directory, kind, index)
+		_ = state.listLocalNavigation(view, directory, kind, index, false)
 	} else {
 		state.navigateSFTPDirectoryNavigation(view, directory, kind, index)
 	}
 }
 
 func (state *State) navigateLocalDirectory(view *sftpView, directory string) error {
-	return state.listLocalNavigation(view, directory, sftpNavigationManual, 0)
+	return state.listLocalNavigation(view, directory, sftpNavigationManual, 0, false)
 }
 
 func (state *State) cancelSFTPNavigation(view *sftpView) {
 	if view.detached != nil {
-		view.detached.cancelBrowseNavigation(false, view.navigation.path)
+		view.detached.cancelBrowseNavigationForView(view, view.navigation.path)
 	}
 	view.navigation = sftpNavigation{}
 	view.remoteSeq++
@@ -282,7 +349,7 @@ func (state *State) cancelSFTPNavigation(view *sftpView) {
 	}
 	view.waiting, view.pathRequest = "", ""
 	view.waitingID, view.preparingID = 0, 0
-	view.terminalPath = ""
+	view.terminalPath, view.terminalLocate = "", false
 	if view.operation == sftpclient.OperationList {
 		view.busy = false
 	}
@@ -290,51 +357,88 @@ func (state *State) cancelSFTPNavigation(view *sftpView) {
 
 func (state *State) cancelSFTPLocalNavigation(view *sftpView) {
 	if view.detached != nil {
-		view.detached.cancelBrowseNavigation(true, view.lfolder.navigation.path)
+		view.detached.cancelBrowseNavigationForView(view, view.lfolder.navigation.path)
 	}
 	view.localSeq++
 	view.lfolder.navigation = sftpNavigation{}
-	if view.detached != nil {
-		view.detached.pendingLocal = ""
+	if view.paneTab != nil {
+		view.paneTab.pendingLocal = ""
 	}
 	state.retireLocalListingStatus(view)
 }
 
-func sftpHistoryChord(event ui.KeyEvent) (int, bool) {
-	if event.Release || event.Repeat || event.Modifiers != ui.ModifierAlt {
+func sftpHistoryChord(event gfx.KeyEvent) (int, bool) {
+	if event.Release || event.Repeat || event.Modifiers != gfx.ModifierAlt {
 		return 0, false
 	}
 	switch event.Key {
-	case ui.KeyLeft:
+	case gfx.KeyLeft:
 		return -1, true
-	case ui.KeyRight:
+	case gfx.KeyRight:
 		return 1, true
 	}
 	return 0, false
 }
 
-func (state *State) sftpHistoryKey(event ui.KeyEvent) (ui.EventResult, bool) {
+// sftpHistoryButton is sftpHistoryChord for the mouse's side buttons: the Back
+// and Forward of the same history, pressed once.
+func sftpHistoryButton(event gfx.PointerEvent) (int, bool) {
+	if event.Kind != gfx.PointerDown {
+		return 0, false
+	}
+	switch event.Button {
+	case gfx.PointerButtonBack:
+		return -1, true
+	case gfx.PointerButtonForward:
+		return 1, true
+	}
+	return 0, false
+}
+
+func (state *State) sftpHistoryKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	delta, chord := sftpHistoryChord(event)
-	if !chord || state.activeSection != sectionTerminal || state.modal != modalNone || state.transfers.open {
-		return ui.EventResult{}, false
+	if !chord || state.activeSection != sectionTerminal || state.modalBlocksPanel() || state.transfers.open || !state.filesPanelShown() {
+		return gfx.EventResult{}, false
 	}
 	target := event.Target
-	if target.Scope() != hitSFTPEntryList && target.Scope() != hitSFTPBreadcrumbList && target != hitSFTPPathEdit && target != hitSFTPHeaderMore && target != hitSFTPUp && target != hitSFTPRefresh {
-		return ui.EventResult{}, false
+	if target == hitSFTPPath || target == hitSFTPFilter || target == hitSFTPEditor {
+		return gfx.EventResult{}, false
+	}
+	if !state.contextPanelHit(target) && !state.onSFTPListRow(target) && target.Scope() != hitSFTPEntryList {
+		return gfx.EventResult{}, false
 	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
-	if !ok || session.files == nil || session.files.editPath != "" || session.files.dialog != sftpDialogNone {
-		return ui.EventResult{}, false
+	if !ok || session.files == nil || session.files.editPath != "" || session.files.dialogOpen() {
+		return gfx.EventResult{}, false
 	}
 	state.navigateSFTPHistory(session.files, session.files.local, delta)
-	return ui.EventResult{Handled: true, Repaint: true}, true
+	return gfx.EventResult{Handled: true, Repaint: true}, true
+}
+
+// sftpHistoryPointer navigates the docked file panel with a mouse's side
+// buttons, the same Back and Forward its menu and Alt+Left and Alt+Right ask
+// for. The press belongs to the panel the pointer is over: it does not fall
+// through to the row under it, and a folder with nothing to navigate to leaves
+// the row alone as well.
+func (state *State) sftpHistoryPointer(event gfx.PointerEvent) (gfx.EventResult, bool) {
+	delta, ok := sftpHistoryButton(event)
+	if !ok || state.activeSection != sectionTerminal || state.modalBlocksPanel() || state.transfers.open ||
+		!state.filesPanelShown() || !state.contextPanelHit(event.Target) {
+		return gfx.EventResult{}, false
+	}
+	session, ok := state.sessionByIDPointer(state.activeSessionID)
+	if !ok || session.files == nil {
+		return gfx.EventResult{}, false
+	}
+	state.navigateSFTPHistory(session.files, session.files.local, delta)
+	return gfx.EventResult{Handled: true, Repaint: true}, true
 }
 
 func (state *State) sftpHeaderMenuAvailable(view *sftpView) bool {
 	return state.modal == modalNone && !state.transfers.open && view != nil && view.dialog == sftpDialogNone && view.editPath == ""
 }
 
-func (state *State) paintSFTPHistoryMenu(menu *components.DropdownMenu, view *sftpView, local bool, back, forward ui.ID, recent ui.Scope) {
+func (state *State) paintSFTPHistoryMenu(menu *components.DropdownMenu, view *sftpView, local bool, back, forward gfx.ID, recent gfx.Scope) {
 	folder := &view.sftpFolder
 	if local {
 		folder = &view.lfolder
@@ -354,7 +458,7 @@ func (state *State) paintSFTPHistoryMenu(menu *components.DropdownMenu, view *sf
 	menu.AddSeparator()
 }
 
-func (state *State) clickSFTPHistory(view *sftpView, local bool, id, back, forward ui.ID, recent ui.Scope) bool {
+func (state *State) clickSFTPHistory(view *sftpView, local bool, id, back, forward gfx.ID, recent gfx.Scope) bool {
 	switch id {
 	case back:
 		state.navigateSFTPHistory(view, local, -1)

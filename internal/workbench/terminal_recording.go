@@ -33,9 +33,13 @@ type terminalRecordingEvent struct {
 
 type terminalRecording struct {
 	started   time.Duration
+	wall      time.Time // when it started, for the exported file
+	cols      int       // the screen size when it started
+	rows      int
 	events    []terminalRecordingEvent
 	bytes     int
 	active    bool
+	stopped   bool // the user stopped it; a reconnect must not restart it
 	truncated bool
 }
 
@@ -43,7 +47,24 @@ func (recording *terminalRecording) start(now time.Duration) {
 	*recording = terminalRecording{started: now, active: true}
 }
 
+// resume picks a recording a disconnect stopped back up where it left off,
+// keeping the events it already holds. The next events keep arriving from
+// started, so their offsets still line up with the session's clock.
+func (recording *terminalRecording) resume(now time.Duration) {
+	if now < recording.started {
+		recording.started = now
+	}
+	recording.active = true
+}
+
 func (recording *terminalRecording) stop() { recording.active = false }
+
+// userStop is the toggle's stop: the user chose to end the recording, so a
+// later reconnect must not pick it back up.
+func (recording *terminalRecording) userStop() {
+	recording.stop()
+	recording.stopped = true
+}
 
 func (recording *terminalRecording) append(now time.Duration, direction terminalRecordingDirection, data []byte) {
 	if !recording.active || len(data) == 0 {
@@ -67,28 +88,6 @@ func (recording *terminalRecording) append(now time.Duration, direction terminal
 		recording.bytes += length
 		data = data[length:]
 	}
-}
-
-func encodeTerminalRecording(recording *terminalRecording) []byte {
-	flags := uint16(0)
-	if recording.truncated {
-		flags = 1
-	}
-	data := make([]byte, 16, 16+recording.bytes+len(recording.events)*16)
-	copy(data, terminalRecordingMagic[:])
-	binary.LittleEndian.PutUint16(data[8:10], terminalRecordingVersion)
-	binary.LittleEndian.PutUint16(data[10:12], flags)
-	binary.LittleEndian.PutUint32(data[12:16], uint32(len(recording.events)))
-	var header [16]byte
-	for _, event := range recording.events {
-		binary.LittleEndian.PutUint64(header[0:8], uint64(max(event.at, 0)/time.Microsecond))
-		header[8] = byte(event.direction)
-		header[9], header[10], header[11] = 0, 0, 0
-		binary.LittleEndian.PutUint32(header[12:16], uint32(len(event.data)))
-		data = append(data, header[:]...)
-		data = append(data, event.data...)
-	}
-	return data
 }
 
 func replayTerminalRecording(data []byte, apply func(time.Duration, terminalRecordingDirection, []byte) error) error {
@@ -146,17 +145,42 @@ func replayTerminalRecording(data []byte, apply func(time.Duration, terminalReco
 	return nil
 }
 
+// startAutoRecording begins a recording for a session whose host has AutoRecord
+// set, or resumes one a disconnect stopped, so an automatic reconnect continues
+// the same recording. It does nothing if the user stopped the recording: that
+// decision outlives reconnects.
+func (state *State) startAutoRecording(session *Session) {
+	if session == nil || session.term == nil {
+		return
+	}
+	recording := &session.term.recording
+	if recording.stopped || recording.active {
+		return
+	}
+	if recording.started > 0 || len(recording.events) > 0 {
+		// A recording a disconnect stopped keeps its events; the reconnect
+		// continues it rather than starting over.
+		recording.resume(state.now())
+		return
+	}
+	recording.start(state.now())
+	recording.cols, recording.rows = session.term.screen.Size()
+	recording.wall = state.options.WallNow()
+}
+
 func (state *State) toggleTerminalRecording(session *Session) {
 	if session == nil || session.term == nil || session.term.shell == nil {
 		return
 	}
 	recording := &session.term.recording
 	if recording.active {
-		recording.stop()
+		recording.userStop()
 		state.status = state.messages.RecordingStopped
 		return
 	}
 	recording.start(state.now())
+	recording.cols, recording.rows = session.term.screen.Size()
+	recording.wall = state.options.WallNow()
 	state.status = state.messages.RecordingStarted
 }
 
@@ -166,9 +190,9 @@ func (state *State) exportTerminalRecording(session *Session) {
 	}
 	path, err := state.options.SaveFile(app.SaveFileOptions{
 		Title:            state.messages.RecordingExport,
-		SuggestedName:    recordingName(session.Title),
-		DefaultExtension: "mottyrec",
-		Filters:          []app.FileFilter{{Name: "Motty terminal recording", Pattern: "*.mottyrec"}},
+		SuggestedName:    recordingName(session.Title, time.Now()),
+		DefaultExtension: "cast",
+		Filters:          []app.FileFilter{{Name: "Terminal recording", Pattern: "*.cast"}},
 	})
 	if errors.Is(err, app.ErrCanceled) || err == nil && path == "" {
 		return
@@ -177,14 +201,13 @@ func (state *State) exportTerminalRecording(session *Session) {
 		state.showActionFailure(state.messages.RecordingExport, err, state.messages.ActionFeedback.FilePickerFailed)
 		return
 	}
-	if err = writePrivateAtomic(path, encodeTerminalRecording(&session.term.recording)); err != nil {
+	if err = writePrivateAtomic(path, encodeAsciicast(&session.term.recording, session.Title)); err != nil {
 		state.showFileSaveFailure(state.messages.RecordingExport, err)
 		return
 	}
 	state.status = fmt.Sprintf(state.messages.RecordingExportedFmt, path)
 }
 
-func recordingName(title string) string {
-	name := connectionLogName(title)
-	return name[:len(name)-len("-connection-log.txt")] + "-terminal.mottyrec"
+func recordingName(title string, at time.Time) string {
+	return exportFileName(title, "terminal", "cast", at)
 }

@@ -9,6 +9,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -24,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"motty/internal/ai/gate"
@@ -41,6 +43,10 @@ const (
 	DefaultMaxBody     int64 = 1 << 20
 	DefaultCallTimeout       = 5 * time.Minute
 	maxBatch                 = 16
+	// maxSessions bounds the session table. A session is an id and its last
+	// use; retained output expires on its own, so an unused session holds
+	// nothing worth an idle timeout.
+	maxSessions = 128
 )
 
 // Protocol versions this server speaks, newest first.
@@ -52,11 +58,20 @@ const (
 	codeInvalidRequest = -32600
 	codeMethodNotFound = -32601
 	codeInvalidParams  = -32602
+	// codeSessionNotFound is a server-defined code in the JSON-RPC reserved
+	// range. The MCP spec only assigns the HTTP 404 for a request whose
+	// Mcp-Session-Id the server no longer knows; the reference TypeScript
+	// server pairs that status with this code, and clients that inspect the
+	// body use it to tell an expired session from a wrong address.
+	codeSessionNotFound = -32001
 )
 
 const instructions = "Tools to inspect and operate the terminal sessions the user has open in Motty. " +
-	"Call list_sessions first to get a session id. Commands and file changes may need the user's approval " +
-	"in the Motty window; such a call waits for the answer and is refused if the user declines."
+	"Call list_sessions first to get a session id. list_hosts lists saved SSH hosts explicitly opened to agents, " +
+	"including hosts without a session; its host ids are not terminal session ids. Commands and file changes may need the user's approval " +
+	"in the Motty window; such a call waits for the answer and is refused if the user declines. " +
+	"When this shell was reached by ssh from a jump host, SFTP is not that shell: use rzsz_upload and rzsz_download. The remote needs rz and sz. " +
+	"Those calls report how many bytes have moved. The remote screen stays at rz waiting to receive until the end, which is also what it shows when the sender has not connected; call rzsz_status to tell those apart. A client timeout does not mean the transfer failed."
 
 // Config configures a Server.
 type Config struct {
@@ -87,16 +102,27 @@ type Server struct {
 	guidance  string
 	maxBody   int64
 	timeout   time.Duration
-	toolsList json.RawMessage
-	allowed   map[string]bool
 	dispatch  func(context.Context, string, []byte) gate.Result
+
+	// catalog is the tools offered now. SetTools replaces it as a whole, so a
+	// tools/list and the tools/call that follows it see one consistent list.
+	catalog   atomic.Pointer[toolCatalog]
+	catalogMu sync.Mutex // serialises SetTools
+	// listChanged is the tools capability's listChanged: set only where the
+	// transport can deliver notifications/tools/list_changed (Stdio).
+	listChanged bool
+	// initialized is set once a client sent notifications/initialized, after
+	// which the server may notify it.
+	initialized atomic.Bool
 
 	base   context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex // guards http and closed: Serve and Shutdown may race
-	http   *http.Server
-	closed bool
+	mu       sync.Mutex // guards http, closed, sessions and seq: Serve and Shutdown may race
+	http     *http.Server
+	closed   bool
+	sessions map[string]uint64 // session id -> last use, in seq order
+	seq      uint64
 }
 
 // New validates cfg and builds a Server.
@@ -120,7 +146,7 @@ func New(cfg Config) (*Server, error) {
 		maxBody:   cfg.MaxBody,
 		timeout:   cfg.CallTimeout,
 		dispatch:  cfg.Dispatch,
-		allowed:   make(map[string]bool),
+		sessions:  make(map[string]uint64),
 	}
 	s.guidance = cfg.Instructions
 	if s.guidance == "" {
@@ -142,19 +168,52 @@ func New(cfg Config) (*Server, error) {
 	if specs == nil {
 		specs = tools.All()
 	}
+	catalog, err := newToolCatalog(specs)
+	if err != nil {
+		return nil, err
+	}
+	s.catalog.Store(catalog)
+	s.base, s.cancel = context.WithCancel(context.Background())
+	return s, nil
+}
+
+// toolCatalog is the tools a server offers: the tools/list reply and the names
+// a tools/call may use.
+type toolCatalog struct {
+	list    json.RawMessage
+	allowed map[string]bool
+}
+
+func newToolCatalog(specs []tools.Spec) (*toolCatalog, error) {
+	allowed := make(map[string]bool, len(specs))
 	for _, spec := range specs {
-		if spec.Name == "" || s.allowed[spec.Name] {
+		if spec.Name == "" || allowed[spec.Name] {
 			return nil, errors.New("mcp: invalid scoped tool catalog")
 		}
-		s.allowed[spec.Name] = true
+		allowed[spec.Name] = true
 	}
 	list, err := buildToolsListFor(specs)
 	if err != nil {
 		return nil, err
 	}
-	s.toolsList = list
-	s.base, s.cancel = context.WithCancel(context.Background())
-	return s, nil
+	return &toolCatalog{list: list, allowed: allowed}, nil
+}
+
+// SetTools replaces the tools the server offers. A call already running keeps
+// going; the next tools/list and tools/call see the new list. It reports
+// whether the list differs from the one it replaced.
+func (s *Server) SetTools(specs []tools.Spec) (changed bool, err error) {
+	catalog, err := newToolCatalog(specs)
+	if err != nil {
+		return false, err
+	}
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	if bytes.Equal(s.catalog.Load().list, catalog.list) {
+		return false, nil
+	}
+	s.catalog.Store(catalog)
+	return true, nil
 }
 
 // GenerateToken returns a fresh random token: 32 bytes, base64url.
@@ -271,9 +330,61 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	out := s.handleBody(r.Context(), body)
-	if r.Context().Err() != nil {
-		return // the client left; nobody to answer
+	ctx := r.Context()
+	if id := r.Header.Get("Mcp-Session-Id"); id != "" {
+		// A session has no idle timeout while the server runs. The id is not a
+		// credential (every request carries the bearer token); it only scopes
+		// retained output, whose own lifetime is ten minutes. Expiring an idle
+		// session made clients that treat 404 as fatal, instead of starting a
+		// new session, fail every call after thirty quiet minutes.
+		s.mu.Lock()
+		_, ok := s.sessions[id]
+		if ok {
+			s.seq++
+			s.sessions[id] = s.seq
+		}
+		s.mu.Unlock()
+		if !ok {
+			// The MCP spec requires 404 for a session the server does not know,
+			// so the client starts a new one; the stdio bridge does that itself.
+			// The JSON-RPC body names the cause for clients that read it instead
+			// of treating every 404 as a wrong URL.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNotFound)
+			w.Write(errorResponse(nil, codeSessionNotFound, "Session not found"))
+			return
+		}
+		ctx = gate.WithOutputOwner(ctx, id)
+	} else {
+		var request rpcRequest
+		if json.Unmarshal(body, &request) == nil && request.JSONRPC == "2.0" && request.Method == "initialize" && len(request.ID) > 0 && validID(request.ID) {
+			var random [24]byte
+			if _, err := rand.Read(random[:]); err != nil {
+				http.Error(w, "cannot create MCP session", http.StatusInternalServerError)
+				return
+			}
+			id := base64.RawURLEncoding.EncodeToString(random[:])
+			s.mu.Lock()
+			s.addSession(id)
+			s.mu.Unlock()
+			w.Header().Set("Mcp-Session-Id", id)
+			ctx = gate.WithOutputOwner(ctx, id)
+		}
+	}
+	if token, ok := rzszProgressCall(r.Header.Get("Accept"), body); ok {
+		if flusher, can := w.(http.Flusher); can {
+			s.serveRZSZProgress(w, flusher, ctx, body, token)
+			return
+		}
+	}
+	out := s.handleBody(ctx, body)
+	// A request the client abandoned has nobody to answer. A request the server
+	// cancelled itself (Shutdown) still gets its reply: the client is waiting on
+	// the open connection, and an empty 200 without a content type is not a
+	// response MCP clients accept, so they fail the call as a transport error.
+	if r.Context().Err() != nil && s.base.Err() == nil {
+		return
 	}
 	if out == nil {
 		w.WriteHeader(http.StatusAccepted)
@@ -282,6 +393,23 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write(out)
+}
+
+// addSession records a new session, forgetting the one that has gone longest
+// without a request when the table is full. The caller holds s.mu.
+func (s *Server) addSession(id string) {
+	if len(s.sessions) >= maxSessions {
+		var oldestID string
+		var oldest uint64
+		for key, used := range s.sessions {
+			if oldestID == "" || used < oldest {
+				oldestID, oldest = key, used
+			}
+		}
+		delete(s.sessions, oldestID)
+	}
+	s.seq++
+	s.sessions[id] = s.seq
 }
 
 // authorized compares the presented bearer token with the configured one in
@@ -423,7 +551,16 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) []byte {
 		return errorResponse(req.ID, codeInvalidRequest, "invalid request")
 	}
 	if !hasID {
+		if req.Method == "notifications/initialized" {
+			s.initialized.Store(true)
+		}
 		return nil // notification: acknowledged by the transport, never answered
+	}
+	if req.Method != "initialize" && req.Method != "ping" {
+		// A client sends other requests only once it has initialized. The
+		// stdio bridge forwards lines concurrently, so this request can arrive
+		// before the notifications/initialized the client wrote first.
+		s.initialized.Store(true)
 	}
 	switch req.Method {
 	case "initialize":
@@ -431,7 +568,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) []byte {
 	case "ping":
 		return resultResponse(req.ID, json.RawMessage(`{}`))
 	case "tools/list":
-		return resultResponse(req.ID, s.toolsList)
+		return resultResponse(req.ID, s.catalog.Load().list)
 	case "tools/call":
 		result, perr := s.callTool(ctx, req.Params)
 		if perr != nil {
@@ -466,7 +603,7 @@ func (s *Server) initialize(params json.RawMessage) json.RawMessage {
 		Instructions    string         `json:"instructions"`
 	}{
 		ProtocolVersion: version,
-		Capabilities:    map[string]any{"tools": map[string]any{"listChanged": false}},
+		Capabilities:    map[string]any{"tools": map[string]any{"listChanged": s.listChanged}},
 		ServerInfo:      map[string]any{"name": s.name, "version": s.ver},
 		Instructions:    s.guidance,
 	})
@@ -495,25 +632,52 @@ func buildToolsListFor(specs []tools.Spec) (json.RawMessage, error) {
 		if sp.Kind == tools.Read {
 			a.DestructiveHint = &no
 		}
-		list = append(list, entry{sp.Name, sp.Description, sp.Schema, a})
+		// inputSchema is required to be a JSON Schema object. A missing schema
+		// serialized as null, which strict clients reject for the whole list.
+		schema := sp.Schema
+		if len(schema) == 0 || string(schema) == "null" {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
+		list = append(list, entry{sp.Name, sp.Description, schema, a})
 	}
 	return json.Marshal(struct {
 		Tools []entry `json:"tools"`
 	}{list})
 }
 
+// textContent is one item of a tool result's content: text, or a picture as
+// base64 data with its MIME type.
 type textContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
+// MarshalJSON writes each kind of item with only its own fields: a text item
+// always has its text, even an empty one, and a picture none.
+func (c textContent) MarshalJSON() ([]byte, error) {
+	if c.Type == "image" {
+		return json.Marshal(struct {
+			Type     string `json:"type"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		}{c.Type, c.Data, c.MimeType})
+	}
+	return json.Marshal(struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{c.Type, c.Text})
 }
 
 type callResult struct {
-	Content []textContent `json:"content"`
-	IsError bool          `json:"isError"`
+	Content           []textContent   `json:"content"`
+	IsError           bool            `json:"isError"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
 }
 
 func toolResult(text string, isErr bool) json.RawMessage {
-	b, _ := json.Marshal(callResult{Content: []textContent{{"text", text}}, IsError: isErr})
+	b, _ := json.Marshal(callResult{Content: []textContent{{Type: "text", Text: text}}, IsError: isErr})
 	return b
 }
 
@@ -530,7 +694,7 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (json.Raw
 	if p.Name == "" {
 		return nil, &rpcError{codeInvalidParams, "name is required"}
 	}
-	if !s.allowed[p.Name] {
+	if !s.catalog.Load().allowed[p.Name] {
 		return nil, &rpcError{codeInvalidParams, "unknown tool: " + p.Name}
 	}
 	args := strings.TrimSpace(string(p.Arguments))
@@ -563,7 +727,15 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (json.Raw
 	}()
 	select {
 	case res := <-done:
-		return toolResult(res.Text, res.IsError), nil
+		content := []textContent{{Type: "text", Text: res.Text}}
+		for _, image := range res.Images {
+			content = append(content, textContent{Type: "image", Data: base64.StdEncoding.EncodeToString(image.Data), MimeType: image.MediaType})
+		}
+		encoded, err := json.Marshal(callResult{Content: content, IsError: res.IsError, StructuredContent: res.Structured})
+		if err != nil {
+			return toolResult("cannot encode tool result: "+err.Error(), true), nil
+		}
+		return encoded, nil
 	case <-ctx.Done():
 		// The goroutine ends when the backend honours ctx; it never blocks on done.
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

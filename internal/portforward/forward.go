@@ -10,7 +10,10 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 // DialFunc opens one stream to the configured destination.
@@ -34,15 +37,23 @@ type Config struct {
 	ListenAddress string
 	Destination   string
 	Mode          Mode
-	Listen        ListenFunc
-	Dial          DialFunc
-	Notify        func()
+	MaxStreams    int
+	// AllowNonLoopback accepts a listen address that is not a loopback IP,
+	// including a wildcard such as 0.0.0.0. Set it only for an address the user
+	// chose on this device; never for a listener this code places by itself, and
+	// never for an address that only arrived from another machine's
+	// configuration.
+	AllowNonLoopback bool
+	Listen           ListenFunc
+	Dial             DialFunc
+	Notify           func()
 }
 
 // Status is a consistent snapshot of a running forward.
 type Status struct {
 	Version       uint64
 	ListenAddress string
+	Listening     bool
 	Active        int
 	Accepted      uint64
 	Uploaded      uint64
@@ -51,7 +62,7 @@ type Status struct {
 	Closed        bool
 }
 
-// Forward owns one loopback listener and the streams accepted from it.
+// Forward owns one TCP listener and the streams accepted from it.
 type Forward struct {
 	listener    net.Listener
 	destination string
@@ -63,6 +74,7 @@ type Forward struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	wait        sync.WaitGroup
+	streams     chan struct{}
 
 	mu     sync.Mutex
 	status Status
@@ -83,20 +95,22 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-// Start binds a loopback TCP listener and begins forwarding accepted streams.
-// ListenAddress must contain a literal loopback IP, never a wildcard or a host
-// name, so an accidental configuration cannot expose a service. ModeRemote
-// binds through Listen; every other mode binds on the local machine.
+// Start binds a TCP listener and begins forwarding accepted streams.
+// ListenAddress must contain a literal IP address, never a host name, so an
+// accidental configuration cannot expose a service to a name that later
+// resolves somewhere else. Unless AllowNonLoopback is set, the IP must be a
+// loopback address and may not be a wildcard. ModeRemote binds through Listen;
+// every other mode binds on the local machine.
 func Start(config Config) (*Forward, error) {
 	if config.Dial == nil {
 		return nil, errors.New("portforward: no remote dialer")
 	}
-	if err := validateAddress(config.ListenAddress, true); err != nil {
+	if err := validateListenAddress(config.ListenAddress, config.AllowNonLoopback); err != nil {
 		return nil, fmt.Errorf("portforward: listen address: %w", err)
 	}
 	switch config.Mode {
 	case ModeLocal, ModeRemote:
-		if err := validateAddress(config.Destination, false); err != nil {
+		if err := validateDestination(config.Destination); err != nil {
 			return nil, fmt.Errorf("portforward: destination: %w", err)
 		}
 		if config.Mode == ModeRemote && config.Listen == nil {
@@ -117,12 +131,16 @@ func Start(config Config) (*Forward, error) {
 	if err != nil {
 		return nil, fmt.Errorf("portforward: listen on %s: %w", config.ListenAddress, err)
 	}
+	var streams chan struct{}
+	if config.MaxStreams > 0 {
+		streams = make(chan struct{}, config.MaxStreams)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	forward := &Forward{
 		listener: listener, destination: config.Destination, mode: config.Mode, dial: config.Dial, notify: config.Notify,
-		ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[*peer]struct{}),
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[*peer]struct{}), streams: streams,
 	}
-	forward.status = Status{Version: 1, ListenAddress: listener.Addr().String()}
+	forward.status = Status{Version: 1, ListenAddress: listener.Addr().String(), Listening: true}
 	forward.wait.Add(1)
 	go forward.accept()
 	return forward, nil
@@ -143,7 +161,7 @@ func (forward *Forward) Done() <-chan struct{} { return forward.done }
 func (forward *Forward) Close() {
 	forward.closeOnce.Do(func() {
 		forward.cancel()
-		_ = forward.listener.Close()
+		forward.stopListening()
 		forward.mu.Lock()
 		forward.status.Closed = true
 		forward.status.Version++
@@ -152,29 +170,51 @@ func (forward *Forward) Close() {
 			peers = append(peers, *connection)
 		}
 		forward.mu.Unlock()
+		listenerClosed := make(chan struct{})
+		go func() {
+			_ = forward.listener.Close()
+			close(listenerClosed)
+		}()
+		// Close every local socket before waiting for any SSH close reply.
 		for _, connection := range peers {
-			_ = connection.local.Close()
-			if connection.remote != nil {
-				_ = connection.remote.Close()
+			local := connection.local
+			if forward.mode == ModeRemote {
+				local = connection.remote
+			}
+			if local != nil {
+				_ = local.Close()
 			}
 		}
+		for _, connection := range peers {
+			remote := connection.remote
+			if forward.mode == ModeRemote {
+				remote = connection.local
+			}
+			if remote != nil {
+				_ = remote.Close()
+			}
+		}
+		<-listenerClosed
 		forward.wait.Wait()
 		close(forward.done)
 		forward.wake()
 	})
 }
 
-// CloseAsync stops accepting at once, so the listen address is free when it
-// returns, and leaves closing the streams and waiting for them to a goroutine:
-// a stream over a dead connection can take a long while to let go.
+// CloseAsync frees local listeners immediately. Remote listener cancellation
+// also runs in the background because SSH may wait for the server's reply.
 func (forward *Forward) CloseAsync() {
 	forward.cancel()
-	_ = forward.listener.Close()
+	forward.stopListening()
+	if forward.mode != ModeRemote {
+		_ = forward.listener.Close()
+	}
 	go forward.Close()
 }
 
 func (forward *Forward) accept() {
 	defer forward.wait.Done()
+	defer forward.stopListening()
 	for {
 		local, err := forward.listener.Accept()
 		if err != nil {
@@ -188,6 +228,15 @@ func (forward *Forward) accept() {
 			_ = local.Close()
 			return
 		}
+		if forward.streams != nil {
+			select {
+			case forward.streams <- struct{}{}:
+			default:
+				forward.mu.Unlock()
+				_ = local.Close()
+				continue
+			}
+		}
 		forward.peers[connection] = struct{}{}
 		forward.status.Active++
 		forward.status.Accepted++
@@ -199,8 +248,24 @@ func (forward *Forward) accept() {
 	}
 }
 
+func (forward *Forward) stopListening() {
+	forward.mu.Lock()
+	changed := forward.status.Listening
+	if changed {
+		forward.status.Listening = false
+		forward.status.Version++
+	}
+	forward.mu.Unlock()
+	if changed {
+		forward.wake()
+	}
+}
+
 func (forward *Forward) serve(connection *peer) {
 	defer forward.wait.Done()
+	if forward.streams != nil {
+		defer func() { <-forward.streams }()
+	}
 	destination := forward.destination
 	localReader := io.Reader(connection.local)
 	switch forward.mode {
@@ -327,21 +392,47 @@ func (forward *Forward) wake() {
 	}
 }
 
-func validateAddress(address string, loopback bool) error {
+func validateListenAddress(address string, allowNonLoopback bool) error {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil || host == "" {
 		return errors.New("expected host:port")
 	}
 	port, err := strconv.Atoi(portText)
-	if err != nil || port < 0 || port > 65535 || !loopback && port == 0 {
-		return errors.New("port must be 1-65535")
-	}
-	if !loopback {
-		return nil
+	if err != nil || port < 0 || port > 65535 {
+		return errors.New("port must be 0-65535")
 	}
 	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return errors.New("listener must use a literal loopback address")
+	if ip == nil {
+		return errors.New("listener must use a literal IP address")
+	}
+	if !allowNonLoopback && (ip.IsUnspecified() || !ip.IsLoopback()) {
+		return errors.New("listener must use a literal loopback address unless non-loopback listening is allowed")
+	}
+	return nil
+}
+
+// MaxDestinationHostBytes bounds a forward destination host as entered.
+const MaxDestinationHostBytes = 1024
+
+// ValidDestinationHost reports whether host can name a forward destination:
+// non-empty, within MaxDestinationHostBytes, valid UTF-8, and free of
+// whitespace and control characters. IPv4, IPv6 and host names are accepted
+// as written.
+func ValidDestinationHost(host string) bool {
+	if host == "" || len(host) > MaxDestinationHostBytes || !utf8.ValidString(host) {
+		return false
+	}
+	return !strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+func validateDestination(address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return errors.New("expected host:port")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("port must be 1-65535")
 	}
 	return nil
 }

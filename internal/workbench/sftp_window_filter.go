@@ -2,67 +2,121 @@ package workbench
 
 import (
 	"github.com/vivaui/viva/components"
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 )
 
 func (w *sftpWindow) headerMenu() (int, bool) {
 	for side := range 2 {
-		if w.folder(side == 0).headerMenuOpen {
+		if folder := w.sideFolder(side); folder != nil && folder.headerMenuOpen {
 			return side, true
 		}
 	}
 	return 0, false
 }
+
 func (w *sftpWindow) headerMenuOpen() bool { _, ok := w.headerMenu(); return ok }
+
 func (w *sftpWindow) closeHeaderMenu() {
-	w.view.lfolder.headerMenuOpen, w.view.sftpFolder.headerMenuOpen = false, false
+	for _, tab := range w.allTabs() {
+		if tab.view != nil {
+			tab.view.lfolder.headerMenuOpen = false
+			tab.view.sftpFolder.headerMenuOpen = false
+		}
+	}
 }
 
-func (w *sftpWindow) targetSide(id ui.ID) (bool, bool) {
+func (w *sftpWindow) targetSide(id gfx.ID) (int, bool) {
 	for side := range 2 {
+		if _, ok := id.In(sftpWindowBreadcrumbs[side]); ok {
+			return side, true
+		}
+		if id == sftpWindowPathEdit[side] {
+			return side, true
+		}
 		if _, ok := id.In(sftpWindowRecentHits[side]); ok {
-			return side == 0, true
+			return side, true
 		}
 		if id == sftpWindowHistoryBack[side] || id == sftpWindowHistoryForward[side] {
-			return side == 0, true
+			return side, true
+		}
+		if _, ok := id.In(sftpPaneSubtabHits[side]); ok {
+			return side, true
+		}
+		if _, ok := id.In(sftpPaneSubtabCloseHits[side]); ok {
+			return side, true
+		}
+		if _, ok := id.In(sftpPanePickerGroupHits[side]); ok {
+			return side, true
+		}
+		if _, ok := id.In(sftpPanePickerHostHits[side]); ok {
+			return side, true
 		}
 	}
-	switch id {
-	case hitSFTPLocationProfiles, hitSFTPBrowseSync, hitSFTPLocalPlaces, hitSFTPLocalStar:
-		return true, true
-	case hitSFTPBookmarkList, hitSFTPBookmarkToggle, hitSFTPNewLink, hitSFTPWindowUpload, hitSFTPWindowDownload:
-		return false, true
+	if id == hitSFTPBrowseSync {
+		return 0, true
 	}
-	if local, _, ok := w.rowTarget(id); ok {
-		return local, true
+	if side, _, ok := w.rowTarget(id); ok {
+		return side, true
 	}
 	for side := range 2 {
+		if id == sftpWindowTreeToggle[side] {
+			return side, true
+		}
+		if _, ok := id.In(sftpWindowTreeRows[side]); ok {
+			return side, true
+		}
+		if _, ok := id.In(sftpWindowTreeDisclosures[side]); ok {
+			return side, true
+		}
 		if _, ok := id.In(sftpWindowSortHits[side]); ok {
-			return side == 0, true
+			return side, true
 		}
 		if _, ok := id.In(sftpWindowActions[side]); ok {
-			return side == 0, true
+			return side, true
 		}
-		for _, ids := range [][2]ui.ID{sftpWindowPath, sftpWindowFilter, sftpWindowList, sftpWindowMore, sftpWindowFilterClear, sftpWindowFilterToggle, sftpWindowHidden, sftpWindowHeaderHidden, sftpWindowRefresh, sftpWindowUp, sftpWindowNewFolder, sftpWindowBar} {
+		if _, ok := id.In(sftpPaneSubtabMenuHits[side]); ok {
+			return side, true
+		}
+		if _, ok := id.In(sftpPaneSubtabMenuCloseHits[side]); ok {
+			return side, true
+		}
+		if tree.Within(id.Scope(), sftpPaneSubtabMenuScope[side]) {
+			return side, true
+		}
+		for _, ids := range [][2]gfx.ID{
+			sftpWindowPath, sftpWindowFilter, sftpWindowList, sftpWindowMore,
+			sftpWindowFilterClear, sftpWindowFilterToggle, sftpWindowHidden,
+			sftpWindowRefresh, sftpWindowUp, sftpWindowNewFile, sftpWindowNewFolder,
+			sftpWindowTreeBar, sftpWindowTreeSplit, sftpPaneSudoMode, sftpPanePlacesList, sftpPanePlacesStar,
+			sftpPaneTransferBtn, sftpPaneSubtabAdd, sftpPaneSubtabOverflow, sftpPaneSubtabMenuCard, sftpPaneSelectHostBtn, sftpPaneOpenLocalBtn,
+			sftpPanePickerBack, sftpPanePickerLocal, sftpPanePickerSearch,
+			sftpPaneConnectClose, sftpPaneConnectRetry, sftpPaneConnectAuth, sftpPaneConnectStart,
+		} {
 			if id == ids[side] {
-				return side == 0, true
+				return side, true
 			}
 		}
 	}
-	return false, false
+	return 0, false
 }
 
-func (w *sftpWindow) applyFolderFilter(local bool) {
+func (w *sftpWindow) applyFolderFilter(side int) {
+	tab := w.visibleTabOn(side)
+	if tab == nil || tab.view == nil {
+		return
+	}
 	w.cancelDrag()
-	folder := w.folder(local)
+	folder := tab.folder()
 	folder.rememberSelection()
-	w.owner.applySFTPFilter(w.view, folder, false)
-	w.ui.offset[sideIndex(local)] = float32(folder.first) * sftpRowHeight
+	w.owner.applySFTPFilter(tab.view, folder, false)
+	tab.offset = float32(folder.first) * sftpRowHeight
+	w.ui.offset[side] = tab.offset
 }
 
-func (w *sftpWindow) clickFilterControl(id ui.ID) bool {
-	if local, ok := w.targetSide(id); ok {
-		w.activeLocal, w.view.local = local, local
+func (w *sftpWindow) clickFilterControl(id gfx.ID) bool {
+	if side, ok := w.targetSide(id); ok {
+		w.setActiveSide(side)
 	}
 	if id == hitSFTPWindowHeaderDismiss {
 		w.closeHeaderMenu()
@@ -72,99 +126,173 @@ func (w *sftpWindow) clickFilterControl(id ui.ID) bool {
 		w.closeHeaderMenu()
 	}
 	for side := range 2 {
-		folder, local := w.folder(side == 0), side == 0
-		if w.owner.clickSFTPHistory(w.view, local, id, sftpWindowHistoryBack[side], sftpWindowHistoryForward[side], sftpWindowRecentHits[side]) {
+		tab := w.visibleTabOn(side)
+		if tab == nil || !tab.ready() {
+			continue
+		}
+		folder, local := tab.folder(), tab.isLocal()
+		if w.owner.clickSFTPHistory(tab.view, local, id, sftpWindowHistoryBack[side], sftpWindowHistoryForward[side], sftpWindowRecentHits[side]) {
 			return true
 		}
 		switch id {
 		case sftpWindowMore[side]:
 			w.cancelDrag()
-			w.activeLocal, w.view.local = local, local
+			w.setActiveSide(side)
 			folder.headerMenuOpen = true
-			w.ui.headerScroll = components.MenuScroll{}
 			return true
 		case sftpWindowFilterToggle[side]:
-			w.activeLocal, w.view.local = local, local
+			w.setActiveSide(side)
 			folder.filterOpen = !folder.filterOpen
 			return true
 		case sftpWindowHeaderEditor[side]:
-			w.activeLocal, w.view.local = local, local
-			w.owner.openSFTPInEditor(w.view)
+			w.setActiveSide(side)
+			tab.view.local = local
+			w.owner.openSFTPInEditor(tab.view)
 			return true
-		case sftpWindowHidden[side], sftpWindowHeaderHidden[side]:
-			w.activeLocal, w.view.local = local, local
+		case sftpWindowHidden[side]:
+			w.setActiveSide(side)
 			folder.showHidden = !folder.showHidden
-			w.applyFolderFilter(local)
+			w.owner.rememberSFTPShowHidden(local, folder.showHidden)
+			w.applyFolderFilter(side)
 			return true
 		case sftpWindowFilterClear[side]:
-			w.activeLocal, w.view.local = local, local
+			w.setActiveSide(side)
 			folder.clearFilter()
-			w.applyFolderFilter(local)
+			w.applyFolderFilter(side)
 			return true
 		}
 	}
 	return false
 }
 
-func (w *sftpWindow) filterEscape(event ui.KeyEvent) (ui.EventResult, bool) {
+func (w *sftpWindow) filterEscape(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	for side, id := range sftpWindowFilter {
-		folder := w.folder(side == 0)
-		if event.Target != id || !folder.filterOpen {
+		folder := w.sideFolder(side)
+		if folder == nil || event.Target != id || !folder.filterOpen {
 			continue
 		}
-		result := ui.EventResult{Handled: true, Repaint: true, Focus: id, FocusVisible: true}
+		result := gfx.EventResult{Handled: true, Repaint: true, Focus: id, FocusVisible: true}
 		if _, composing := folder.filterInputEditor().Composition(); composing || event.Repeat {
 			return result, true
 		}
 		if folder.filterInputEditor().String() != "" {
 			folder.clearFilter()
-			w.applyFolderFilter(side == 0)
+			w.applyFolderFilter(side)
 		} else {
 			folder.filterOpen = false
 			result.Focus = sftpWindowList[side]
 			if len(folder.rows) > 0 {
-				result.Focus = sftpWindowRows[side].At(max(0, folder.selected))
+				result.Focus = w.rowID(side, max(0, folder.selected))
 			}
 		}
 		return result, true
 	}
-	return ui.EventResult{}, false
+	return gfx.EventResult{}, false
 }
 
-func (w *sftpWindow) paintHeaderMenu(canvas *ui.Canvas, side int) {
-	m, folder, local := w.owner.messages, w.folder(side == 0), side == 0
-	anchor := w.ui.headerAnchor[side]
-	count := 6 + len(folder.history.recent)
-	if label, _ := w.owner.sftpEditorItem(w.view, folder); label != "" {
-		count++
+func (w *sftpWindow) headerMenuRows(side int, paneWidth float32) menuRows {
+	tab := w.visibleTabOn(side)
+	if tab == nil || !tab.ready() {
+		return menuRows{}
 	}
-	if !local {
-		count++
+	m, folder, local := w.owner.messages, tab.folder(), tab.isLocal()
+	tools := m.Tools
+	var rows menuRows
+	ready := w.owner.sftpNavigationReady(tab.view, local)
+	_, canBack := folder.historyTarget(-1)
+	_, canForward := folder.historyTarget(1)
+	rows.add(components.ContextMenuItem{ID: sftpWindowHistoryBack[side], Label: tools.FilesBack, Shortcut: "Alt+Left", Disabled: !ready || !canBack})
+	rows.add(components.ContextMenuItem{ID: sftpWindowHistoryForward[side], Label: tools.FilesForward, Shortcut: "Alt+Right", Disabled: !ready || !canForward})
+	if paneWidth < sftpPaneNavigationWidth {
+		rows.add(components.ContextMenuItem{ID: sftpWindowUp[side], Label: m.SFTPUp, Icon: lucideIcons[iconSFTPUp], Disabled: w.upDisabled(side)})
+		rows.add(components.ContextMenuItem{ID: sftpWindowRefresh[side], Label: m.SFTPRefresh, Icon: lucideIcons[iconRefresh], Disabled: w.refreshDisabled(side)})
 	}
-	narrow := w.ui.list[side].Width < 400
-	if !local && narrow {
-		count += 2
-	}
-	bounds := ui.Rect{X: anchor.X + anchor.Width - 224, Y: anchor.Y + anchor.Height + 4, Width: 224, Height: float32(count*32 + 8)}
-	menu := components.BeginDropdownMenu(canvas, w.owner.Theme(), bounds, components.DropdownMenuOptions{Layer: popupLayer, Scope: hitSFTPWindowHeaderDismiss, DismissID: hitSFTPWindowHeaderDismiss, Viewport: ui.Rect{Width: w.ui.size.Width, Height: w.ui.size.Height}, Scroll: &w.ui.headerScroll})
-	w.owner.paintSFTPHistoryMenu(&menu, w.view, local, sftpWindowHistoryBack[side], sftpWindowHistoryForward[side], sftpWindowRecentHits[side])
-	menu.AddItem(components.DropdownMenuItem{ID: sftpWindowFilterToggle[side], Label: m.Tools.FilesFilterLabel, Icon: lucideIcons[iconSearch], Selected: folder.filterOpen || folder.filterInputEditor().String() != ""})
-	hiddenIcon, hiddenLabel := uint8(iconEyeOff), m.Tools.FilesShowHidden
-	if folder.showHidden {
-		hiddenIcon, hiddenLabel = iconEye, m.Tools.FilesHideHidden
-	}
-	menu.AddItem(components.DropdownMenuItem{ID: sftpWindowHeaderHidden[side], Label: hiddenLabel, Icon: lucideIcons[hiddenIcon], Selected: folder.showHidden})
-	if label, disabled := w.owner.sftpEditorItem(w.view, folder); label != "" {
-		menu.AddItem(components.DropdownMenuItem{ID: sftpWindowHeaderEditor[side], Label: label, Icon: lucideIcons[iconExternal], Disabled: disabled})
-	}
-	busy := w.browse.pending != nil || local && w.pendingLocal != "" || !local && (w.view.busy || !w.connected())
-	menu.AddItem(components.DropdownMenuItem{ID: sftpWindowNewFolder[side], Label: m.SFTPNewDirectory, Icon: lucideIcons[iconFolderPlus], Disabled: busy})
-	if !local {
-		menu.AddItem(components.DropdownMenuItem{ID: hitSFTPNewLink, Label: m.Tools.TipNewLink, Icon: lucideIcons[iconLink], Disabled: busy})
-		if narrow {
-			menu.AddItem(components.DropdownMenuItem{ID: hitSFTPWindowUpload, Label: m.SFTPWindow.Upload, Icon: lucideIcons[iconUpload], Disabled: !w.canTransfer(true)})
-			menu.AddItem(components.DropdownMenuItem{ID: hitSFTPWindowDownload, Label: m.SFTPWindow.Download, Icon: lucideIcons[iconDownload], Disabled: !w.canTransfer(false)})
+	if len(folder.history.recent) > 0 {
+		rows.add(components.ContextMenuItem{Label: tools.FilesRecent, Disabled: true})
+		for index, directory := range folder.history.recent {
+			rows.add(components.ContextMenuItem{ID: sftpWindowRecentHits[side].At(index), Label: directory, Hint: directory, Disabled: !ready, Selected: directory == folder.path})
 		}
 	}
-	menu.End()
+	rows.separate()
+	rows.add(components.ContextMenuItem{ID: sftpWindowFilterToggle[side], Label: tools.FilesFilterLabel, Icon: lucideIcons[iconSearch], Kind: components.ContextMenuCheckbox, Checked: folder.filterOpen || folder.filterInputEditor().String() != ""})
+	if label, disabled := w.owner.sftpEditorItem(tab.view, folder); label != "" {
+		rows.add(components.ContextMenuItem{ID: sftpWindowHeaderEditor[side], Label: label, Icon: lucideIcons[iconExternal], Disabled: disabled})
+	}
+	busy := w.browse.pending != nil || (local && tab.pendingLocal != "") || (!local && (tab.view.busy || !tab.connected()))
+	rows.add(components.ContextMenuItem{
+		ID:    sftpWindowActions[side].At(sftpWindowActionIndex(hitSFTPCalculateDirectorySize)),
+		Label: m.SFTPWindow.CalculateDirectorySize, Icon: lucideIcons[iconInfo], Disabled: folder.path == "" || (!local && tab.view.openFiles == nil),
+	})
+	rows.add(components.ContextMenuItem{ID: sftpWindowNewFile[side], Label: m.SFTPNewFile, Icon: lucideIcons[iconSFTPNewFile], Disabled: busy})
+	rows.add(components.ContextMenuItem{ID: sftpWindowNewFolder[side], Label: m.SFTPNewDirectory, Icon: lucideIcons[iconSFTPNewDirectory], Disabled: busy})
+	if !local {
+		rows.add(components.ContextMenuItem{ID: hitSFTPNewLink, Label: tools.TipNewLink, Icon: lucideIcons[iconLink], Disabled: busy})
+	}
+	if paneWidth < sftpPaneTransferWidth {
+		transferGlyph := uint8(iconSFTPUpload)
+		if !local {
+			if other := w.visibleTabOn(1 - side); other != nil && other.isLocal() {
+				transferGlyph = iconDownload
+			} else {
+				transferGlyph = iconCopy
+			}
+		}
+		rows.add(components.ContextMenuItem{ID: sftpPaneTransferBtn[side], Label: w.transferButtonLabel(side), Icon: lucideIcons[transferGlyph], Disabled: !w.canTransferFrom(side)})
+	}
+	rows.separate()
+	rows.add(components.ContextMenuItem{ID: sftpPaneSubtabAdd[side], Label: m.SFTPWindow.NewPaneTab, Icon: lucideIcons[iconPlus]})
+	return rows
+}
+
+const (
+	sftpPaneNavigationWidth = 340
+	sftpPaneTransferWidth   = 420
+	sftpPaneShortDateWidth  = 420
+)
+
+func (w *sftpWindow) upDisabled(side int) bool {
+	tab := w.visibleTabOn(side)
+	if tab == nil || !tab.ready() {
+		return true
+	}
+	folder := tab.folder()
+	if folder == nil || folder.path == "" || w.browse.pending != nil {
+		return true
+	}
+	if tab.isLocal() {
+		return tab.pendingLocal != "" || tab.view.localBusy
+	}
+	return tab.view.busy || !tab.connected()
+}
+
+func (w *sftpWindow) refreshDisabled(side int) bool {
+	tab := w.visibleTabOn(side)
+	if tab == nil || w.browse.pending != nil {
+		return true
+	}
+	if tab.isLocal() {
+		return tab.pendingLocal != "" || tab.view.localBusy
+	}
+	return tab.view.busy || (!tab.connected() && !tab.canReconnectOwned())
+}
+
+func (w *sftpWindow) declareHeaderMenus(anchors *[2]ui.Box) {
+	side, open := w.headerMenu()
+	if !open || !anchors[side].Valid() {
+		return
+	}
+	tab := w.visibleTabOn(side)
+	if tab == nil || tab.view == nil || !w.owner.sftpHeaderMenuAvailable(tab.view) {
+		if folder := w.sideFolder(side); folder != nil {
+			folder.headerMenuOpen = false
+		}
+		return
+	}
+	rows := w.headerMenuRows(side, w.ui.panes[side].bounds.Width)
+	folder := tab.folder()
+	w.owner.declareMenuOn(&folder.headerMenuOpen, anchors[side], &rows, func(id gfx.ID) {
+		if !w.clickFilterControl(id) {
+			w.click(id)
+		}
+	})
 }

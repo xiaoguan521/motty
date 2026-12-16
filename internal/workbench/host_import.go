@@ -3,12 +3,13 @@ package workbench
 import (
 	"errors"
 	"fmt"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 	"path/filepath"
 	"strings"
 
 	"github.com/vivaui/viva/app"
 	"motty/internal/i18n"
+	"motty/internal/keyidentity"
 	"motty/internal/sshconfig"
 	"motty/internal/sshconn"
 )
@@ -28,6 +29,7 @@ type hostImportResult struct {
 
 type hostImportPlan struct {
 	hosts          []Host
+	hostUpdates    map[uint32]*sshconfig.ConnectionOptions
 	identities     []identityRecord
 	proxies        []proxyRecord
 	warnings       []string
@@ -43,18 +45,31 @@ type hostConnection struct {
 	port    uint16
 }
 
+// importedHostKey names a host already in the state or one this import has
+// made: the same alias pointing at the same place. The connection alone is not
+// enough, because two aliases that reach one server are two hosts to the user.
+type importedHostKey struct {
+	label   string
+	address string
+	user    string
+	port    uint16
+}
+
 type hostImportBuilder struct {
 	state       *State
 	plan        hostImportPlan
 	sources     map[string]sshconfig.Host
 	aliasIDs    map[string]uint32
-	connections map[hostConnection]Host
+	imported    map[importedHostKey]Host
+	usedIDs     map[string]struct{}
 	identitySet map[string]struct{}
 	routes      map[uint32]uint32
 }
 
 func (state *State) importSSHConfig() {
-	paths, err := state.options.OpenFiles(app.OpenFileOptions{Title: state.messages.SSHConfigPickerTitle})
+	paths, err := state.options.OpenFiles(app.OpenFileOptions{
+		Title: state.messages.SSHConfigPickerTitle, ShowHiddenFiles: true,
+	})
 	if errors.Is(err, app.ErrCanceled) || err == nil && len(paths) == 0 {
 		state.status = state.messages.SSHConfigImportCanceled
 		return
@@ -77,7 +92,8 @@ func newHostImportBuilder(state *State, parsed sshconfig.Result) *hostImportBuil
 		state:       state,
 		sources:     make(map[string]sshconfig.Host, len(parsed.Hosts)),
 		aliasIDs:    make(map[string]uint32, len(parsed.Hosts)),
-		connections: make(map[hostConnection]Host, len(state.hosts)+len(parsed.Hosts)),
+		imported:    make(map[importedHostKey]Host, len(state.hosts)+len(parsed.Hosts)),
+		usedIDs:     make(map[string]struct{}, len(state.hosts)+len(parsed.Hosts)),
 		identitySet: make(map[string]struct{}, len(state.identities)+len(parsed.Hosts)),
 		routes:      make(map[uint32]uint32, len(state.proxies)+len(parsed.Hosts)),
 	}
@@ -85,8 +101,9 @@ func newHostImportBuilder(state *State, parsed sshconfig.Result) *hostImportBuil
 	builder.plan.nextIdentityID = state.nextIdentityID
 	builder.plan.nextProxyID = state.nextProxyID
 	for _, host := range state.hosts {
+		builder.usedIDs[host.CatalogID] = struct{}{}
 		if host.isSSH() {
-			builder.connections[connectionKey(host.Address, host.User, host.Port)] = host
+			builder.imported[importedHostKeyOf(host.Label, host.Address, host.User, host.Port)] = host
 		}
 	}
 	for _, identity := range state.identities {
@@ -113,7 +130,15 @@ func (builder *hostImportBuilder) build(sources []sshconfig.Host) hostImportPlan
 		builder.addSourceHost(source)
 	}
 	for _, source := range sources {
-		builder.addIdentity(source.IdentityFile)
+		if source.Options != nil {
+			for _, path := range source.Options.IdentityFiles {
+				if path != "none" {
+					builder.addIdentity(path)
+				}
+			}
+		} else {
+			builder.addIdentity(source.IdentityFile)
+		}
 	}
 	for _, source := range sources {
 		if len(source.ProxyJump) != 0 {
@@ -138,9 +163,24 @@ func (builder *hostImportBuilder) addSourceHost(source sshconfig.Host) {
 		builder.plan.duplicateHosts++
 		return
 	}
+	builder.plan.hosts[len(builder.plan.hosts)-1].SSHOptions = importedSSHOptions(source.Options)
 	if source.ProxyCommand != "" {
 		builder.addProxyCommand(source)
 	}
+}
+
+func importedSSHOptions(source *sshconfig.ConnectionOptions) *sshconfig.ConnectionOptions {
+	options := source.Clone()
+	if options != nil {
+		for index, path := range options.IdentityFiles {
+			if path != "none" {
+				if absolute, err := filepath.Abs(path); err == nil {
+					options.IdentityFiles[index] = absolute
+				}
+			}
+		}
+	}
+	return options
 }
 
 // addProxyCommand gives the host just added the source's ProxyCommand as its
@@ -174,8 +214,11 @@ func (builder *hostImportBuilder) addIdentity(path string) {
 	if _, exists := builder.identitySet[absolute]; exists {
 		return
 	}
-	record := inspectIdentity(builder.plan.nextIdentityID, absolute, builder.state.keyMessages())
+	record := inspectIdentity(builder.plan.nextIdentityID, absolute, builder.state.keyMessages(), builder.state.secrets.vault)
 	if record.Error != "" {
+		if _, err := keyidentity.PublicKey(absolute); err == nil {
+			return
+		}
 		builder.warn(fmt.Sprintf(builder.state.messages.SSHConfigWarningIdentityFmt, filepath.Base(path), record.Error))
 		return
 	}
@@ -261,15 +304,15 @@ func (builder *hostImportBuilder) resolveJump(jump sshconfig.JumpHost) (uint32, 
 }
 
 func (builder *hostImportBuilder) ensureHost(label, address, user string, port uint16) (Host, bool) {
-	key := connectionKey(address, user, port)
-	if host, exists := builder.connections[key]; exists {
+	key := importedHostKeyOf(label, address, user, port)
+	if host, exists := builder.imported[key]; exists {
 		return host, false
 	}
-	host := Host{ID: builder.plan.nextHostID, Label: label, Address: address, User: user, Port: port}
+	host := Host{ID: builder.plan.nextHostID, Label: label, Address: address, User: user, Port: port, CatalogID: freshCatalogID(builder.usedIDs)}
 	host.finish()
 	builder.plan.nextHostID++
 	builder.plan.hosts = append(builder.plan.hosts, host)
-	builder.connections[key] = host
+	builder.imported[key] = host
 	return host, true
 }
 
@@ -288,7 +331,7 @@ func (state *State) applyHostImport(plan hostImportPlan) {
 }
 
 // applyHostImportSummary adds what a plan found and tells the user in summary.
-func (state *State) applyHostImportSummary(plan hostImportPlan, summary string) {
+func (state *State) applyHostImportSummary(plan hostImportPlan, summary string) error {
 	state.hosts = append(state.hosts, plan.hosts...)
 	state.identities = append(state.identities, plan.identities...)
 	state.proxies = append(state.proxies, plan.proxies...)
@@ -312,8 +355,9 @@ func (state *State) applyHostImportSummary(plan hostImportPlan, summary string) 
 	state.status = summary
 	state.modal = modalHostImportResult
 	if len(plan.hosts)+len(plan.identities)+len(plan.proxies) > 0 {
-		state.save()
+		return state.saveWithResult()
 	}
+	return nil
 }
 
 func (result *hostImportResult) set(messages i18n.Messages, summary string, warnings []string) {
@@ -334,7 +378,7 @@ func (result *hostImportResult) set(messages i18n.Messages, summary string, warn
 	}
 }
 
-func (state *State) clickHostImportResult(id ui.ID) {
+func (state *State) clickHostImportResult(id gfx.ID) {
 	switch id {
 	case hitHostImportDismiss, hitHostImportClose, hitHostImportDone:
 		state.modal = modalNone
@@ -349,8 +393,41 @@ func connectionKey(address, user string, port uint16) hostConnection {
 	return hostConnection{address: address, user: user, port: port}
 }
 
+func importedHostKeyOf(label, address, user string, port uint16) importedHostKey {
+	if port == 0 {
+		port = defaultPort
+	}
+	return importedHostKey{label: strings.ToLower(label), address: address, user: user, port: port}
+}
+
 func validImportedAddress(address string) bool {
 	return address != "" && !strings.ContainsAny(address, " \t\r\n\x00")
+}
+
+// gitHostingHosts are the public forges a Git remote reaches over SSH. They
+// offer no shell, so a block that points at one is a Git alias even when the
+// remote URL, not the block, names the "git" user.
+var gitHostingHosts = map[string]bool{
+	"github.com":              true,
+	"ssh.github.com":          true,
+	"gitlab.com":              true,
+	"altssh.gitlab.com":       true,
+	"gitee.com":               true,
+	"bitbucket.org":           true,
+	"codeberg.org":            true,
+	"git.sr.ht":               true,
+	"ssh.dev.azure.com":       true,
+	"vs-ssh.visualstudio.com": true,
+}
+
+// gitRemoteAlias reports whether a config block is an alias for a Git remote
+// rather than a host to open: a Git server is asked to run Git as the user
+// "git", and the public forges have no shell to offer either way.
+func gitRemoteAlias(host sshconfig.Host) bool {
+	if strings.EqualFold(strings.TrimSpace(host.User), "git") {
+		return true
+	}
+	return gitHostingHosts[strings.ToLower(strings.TrimSpace(host.HostName))]
 }
 
 func proxyRouteWouldCycle(routes map[uint32]uint32, target, jump uint32) bool {

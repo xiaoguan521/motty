@@ -77,10 +77,11 @@ const (
 	ProtocolSerial
 	ProtocolVNC
 	ProtocolRDP
+	ProtocolSPICE
 )
 
 func (protocol Protocol) valid() bool {
-	return protocol >= ProtocolSSH && protocol <= ProtocolRDP
+	return protocol >= ProtocolSSH && protocol <= ProtocolSPICE
 }
 
 // Reason is a known, non-sensitive result code. It never carries an error
@@ -120,11 +121,26 @@ const (
 	EventReconnectExhausted
 	EventReconnectCanceled
 	EventTrackingStopped
+	EventStarted
+	EventHostKeyPrompt
+	EventAuthenticating
+	EventFinished
+	EventRecovered
 )
 
 func (kind EventKind) valid() bool {
-	return kind >= EventConnected && kind <= EventTrackingStopped
+	return kind >= EventConnected && kind <= EventRecovered
 }
+
+// TargetKind distinguishes reusable catalog entries from borrowed transports.
+type TargetKind uint8
+
+const (
+	TargetUnknown TargetKind = iota
+	TargetSavedHost
+	TargetLocal
+	TargetShared
+)
 
 // Record is one logical session. ID is a random 128-bit identifier that stays
 // with the session when its tab moves between panes or windows; RunID names the
@@ -143,6 +159,10 @@ type Record struct {
 	ReconnectCount int
 	Reason         Reason
 	Truncated      bool
+	CatalogID      string
+	Port           uint16
+	ShellName      string
+	TargetKind     TargetKind
 }
 
 // Event is one step of a record's timeline.
@@ -154,11 +174,23 @@ type Event struct {
 	Reason   Reason
 }
 
-// Cursor is the keyset position of a page: the last returned (StartedAt, ID).
+// Cursor is the last returned composite key, bound to its sort order.
 type Cursor struct {
-	StartedAt time.Time
-	ID        string
+	StartedAt      time.Time
+	ID             string
+	Sort           SortOrder
+	DurationMillis int64
+	Ongoing        bool
 }
+
+type SortOrder uint8
+
+const (
+	SortStartedDesc SortOrder = iota
+	SortStartedAsc
+	SortDurationDesc
+	SortDurationAsc
+)
 
 // Query selects records for List.
 //
@@ -167,6 +199,8 @@ type Cursor struct {
 // Since is inclusive and Until is exclusive, both on StartedAt. Limit clamps to
 // 1..50 (0 means the default of 50), and Cursor continues a previous page.
 type Query struct {
+	Sort     SortOrder
+	Outcome  OutcomeFilter
 	Search   string
 	Status   *Status
 	Protocol *Protocol
@@ -177,9 +211,20 @@ type Query struct {
 	Cursor   Cursor
 }
 
-// Page is one page of records, newest first. More says another page exists;
-// Next is then the cursor to pass to the next List call.
+type OutcomeFilter uint8
+
+const (
+	OutcomeAll OutcomeFilter = iota
+	OutcomeNormal
+	OutcomeAbnormal
+	OutcomeTrackingStopped
+)
+
+// Page contains one sorted page and consistent counts before cursor/limit.
+// More says another page exists; Next continues the same sort and filters.
 type Page struct {
+	Matched int64
+	Total   int64
 	Records []Record
 	Next    Cursor
 	More    bool
@@ -197,6 +242,7 @@ const (
 	OpClear
 	// OpWait orders writes after a previous window's journal queue when a tab moves.
 	OpWait
+	OpDeleteSelection
 )
 
 // Operation is one queued write. Only the fields of its Kind are read.
@@ -211,6 +257,12 @@ type Operation struct {
 	Favorite         bool
 	IncludeFavorites bool
 	Wait             <-chan struct{}
+	IDs              []string
+}
+
+type ClearSelection struct {
+	IDs       []string
+	Favorites int
 }
 
 var (
@@ -343,6 +395,16 @@ func normalizeStart(record Record, now time.Time) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
+	if err := validateDisplayText("catalog id", record.CatalogID); err != nil {
+		return Record{}, err
+	}
+	if len(record.CatalogID) > maxSnapshotBytes || record.TargetKind > TargetShared {
+		return Record{}, ErrInvalidRecord
+	}
+	shell, err := boundedDisplay("shell name", record.ShellName)
+	if err != nil {
+		return Record{}, err
+	}
 	if !record.Protocol.valid() {
 		return Record{}, fmt.Errorf("%w: protocol %d", ErrInvalidRecord, record.Protocol)
 	}
@@ -353,15 +415,19 @@ func normalizeStart(record Record, now time.Time) (Record, error) {
 		started = started.UTC()
 	}
 	return Record{
-		ID:        record.ID,
-		RunID:     record.RunID,
-		Host:      host,
-		Address:   address,
-		Account:   account,
-		Protocol:  record.Protocol,
-		StartedAt: started,
-		Status:    StatusConnecting,
-		Favorite:  record.Favorite,
+		ID:         record.ID,
+		RunID:      record.RunID,
+		Host:       host,
+		Address:    address,
+		Account:    account,
+		Protocol:   record.Protocol,
+		StartedAt:  started,
+		Status:     StatusConnecting,
+		Favorite:   record.Favorite,
+		CatalogID:  record.CatalogID,
+		Port:       record.Port,
+		ShellName:  shell,
+		TargetKind: record.TargetKind,
 	}, nil
 }
 
@@ -372,7 +438,7 @@ func normalizeStart(record Record, now time.Time) (Record, error) {
 func statusAfterEvent(kind EventKind, protocol Protocol) (Status, bool) {
 	switch kind {
 	case EventConnected:
-		if protocol == ProtocolVNC || protocol == ProtocolRDP {
+		if protocol == ProtocolVNC || protocol == ProtocolRDP || protocol == ProtocolSPICE {
 			return StatusActive, true
 		}
 		return 0, false

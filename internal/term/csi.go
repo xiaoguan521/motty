@@ -50,8 +50,9 @@ func (t *Terminal) escDispatchInter(inter, b byte) {
 			t.top, t.bot = 0, t.rows-1
 			t.cx, t.cy, t.pend = 0, 0, false
 			for _, l := range t.scr.lines {
-				for i := range l.cells {
-					l.cells[i] = Cell{R: 'E'}
+				cells := l.span(0, len(l.cells))
+				for i := range cells {
+					cells[i] = Cell{R: 'E'}
 				}
 				l.marks = l.marks[:0]
 				l.hyperlinks = nil
@@ -87,6 +88,10 @@ func (t *Terminal) csiDispatch(final byte) {
 		switch final {
 		case 'c':
 			t.send(append(t.scratch[:0], "\x1b[>1;10;0c"...))
+		case 'm':
+			t.setModifyOtherKeys()
+		case 'n':
+			t.disableModifyOtherKeys()
 		case 'q':
 			t.send(append(t.scratch[:0], "\x1bP>|motty\x1b\\"...))
 		case 'u':
@@ -119,6 +124,7 @@ func (t *Terminal) csiStandard(final byte) {
 	l := t.scr.lines[t.cy]
 	switch final {
 	case '@':
+		t.pend = false
 		t.insertCells(l, t.cx, n)
 	case 'A', 'B':
 		t.moveVertical(final, n)
@@ -131,15 +137,18 @@ func (t *Terminal) csiStandard(final byte) {
 	case 'D':
 		t.pend = false
 		t.cx = max(t.cx-n, 0)
+		t.notePromptColumn()
 	case 'E':
 		t.moveVertical('B', n)
 		t.cx = 0
 	case 'F':
 		t.moveVertical('A', n)
 		t.cx = 0
+		t.notePromptColumn()
 	case 'G', '`':
 		t.pend = false
 		t.cx = min(n-1, t.cols-1)
+		t.notePromptColumn()
 	case 'a':
 		t.pend = false
 		t.cx = min(t.cx+n, t.cols-1)
@@ -167,6 +176,7 @@ func (t *Terminal) csiStandard(final byte) {
 			t.rotate(t.cy, t.bot, n, true, false)
 		}
 	case 'P':
+		t.pend = false
 		t.deleteCells(l, t.cx, n)
 	case 'S':
 		t.scrollUp(n)
@@ -175,6 +185,7 @@ func (t *Terminal) csiStandard(final byte) {
 			t.scrollDown(n)
 		}
 	case 'X':
+		t.pend = false
 		t.eraseRange(l, t.cx, t.cx+n)
 	case 'b':
 		if t.lastRune != 0 {
@@ -210,14 +221,48 @@ func (t *Terminal) csiStandard(final byte) {
 			t.restoreCursor()
 		}
 	case 't':
-		if t.arg(0, 0) == 18 {
-			b := append(t.scratch[:0], "\x1b[8;"...)
-			b = strconv.AppendInt(b, int64(t.rows), 10)
-			b = append(b, ';')
-			b = strconv.AppendInt(b, int64(t.cols), 10)
-			b = append(b, 't')
-			t.send(b)
+		t.reportWindowSize()
+	}
+}
+
+// reportWindowSize answers the size reports of XTWINOPS (CSI Ps t) with the
+// window size, height first: "CSI <answer> ; height ; width t". Programs that
+// place images by the character cell — the kitty graphics protocol, yazi,
+// chafa — ask for the text area and the cell in pixels and fall back to a
+// guessed cell when the terminal stays silent, so a terminal that can measure
+// its font answers. The pixel reports stay unanswered until the owner has
+// measured the cell (SetCellPixels): a wrong cell stretches the program's
+// image, which is worse than the guess it would otherwise pick.
+func (t *Terminal) reportWindowSize() {
+	reply := func(answer byte, height, width int) {
+		b := append(t.scratch[:0], '\x1b', '[')
+		b = append(b, answer, ';')
+		b = strconv.AppendInt(b, int64(height), 10)
+		b = append(b, ';')
+		b = strconv.AppendInt(b, int64(width), 10)
+		b = append(b, 't')
+		t.send(b)
+	}
+	switch report := t.arg(0, 0); report {
+	case 18:
+		reply('8', t.rows, t.cols)
+	case 19:
+		// The screen holds no chrome of its own, so it is the text area.
+		reply('9', t.rows, t.cols)
+	case 14, 15:
+		if t.cellPixelsW <= 0 || t.cellPixelsH <= 0 {
+			return
 		}
+		answer := byte('4') // 14: the text area; 15: the screen, which is the same here
+		if report == 15 {
+			answer = '5'
+		}
+		reply(answer, t.rows*t.cellPixelsH, t.cols*t.cellPixelsW)
+	case 16:
+		if t.cellPixelsW <= 0 || t.cellPixelsH <= 0 {
+			return
+		}
+		reply('6', t.cellPixelsH, t.cellPixelsW)
 	}
 }
 
@@ -248,6 +293,10 @@ func (t *Terminal) csiPrivate(final byte) {
 		t.eraseDisplay(t.arg(0, 0)) // DECSED: no protected cells here
 	case 'K':
 		t.eraseLine(t.arg(0, 0))
+	case 'm':
+		if t.np > 0 && t.arg(0, -1) == 4 {
+			t.answerModifyOtherKeys()
+		}
 	case 'n':
 		t.deviceStatus(true)
 	case 'u':
@@ -265,6 +314,7 @@ func (t *Terminal) moveTo(row, col int) {
 		t.cy = min(row-1, t.rows-1)
 	}
 	t.cx = min(col-1, t.cols-1)
+	t.notePromptColumn()
 }
 
 func (t *Terminal) setMargins() {
@@ -280,6 +330,11 @@ func (t *Terminal) setMargins() {
 }
 
 func (t *Terminal) eraseDisplay(mode int) {
+	// Erasing the screen clears a pending wrap, as xterm does; erasing only the
+	// scrollback (mode 3) leaves the cursor alone.
+	if mode <= 2 {
+		t.pend = false
+	}
 	lines := t.scr.lines
 	switch mode {
 	case 0:
@@ -287,18 +342,37 @@ func (t *Terminal) eraseDisplay(mode int) {
 		for y := t.cy + 1; y < t.rows; y++ {
 			t.eraseLine2(lines[y])
 		}
+		// A line editor can clear the old tail before redrawing a shorter buffer.
+		t.multilineInputBottom = min(t.multilineInputBottom, t.scrolled+uint64(t.cy)+1)
 	case 1:
 		for y := 0; y < t.cy; y++ {
 			t.eraseLine2(lines[y])
 		}
 		t.eraseRange(lines[t.cy], 0, t.cx+1)
 	case 2:
+		t.EndMultilineInput()
+		// Preserve the content before the first clear of a main-screen program,
+		// but keep subsequent clears from treating every dynamic-refresh frame
+		// as new scrollback. OSC 133 C starts a new command and resets the state
+		// so a later clear command or full-screen program gets another history copy.
+		if !t.onAlt && !t.mainScreenCleared {
+			t.pushScreenToHistory()
+		}
 		for _, l := range lines {
 			t.eraseLine2(l)
+		}
+		if !t.onAlt {
+			t.mainScreenCleared = true
+		}
+		if !t.onAlt && t.screenClearedFn != nil {
+			t.screenClearedFn()
 		}
 	case 3:
 		t.clearHistory()
 		t.version++
+		if t.scrollbackClearedFn != nil {
+			t.scrollbackClearedFn()
+		}
 	}
 }
 
@@ -316,7 +390,12 @@ func (t *Terminal) eraseLine(mode int) {
 		t.eraseRange(l, 0, t.cx+1)
 	case 2:
 		t.eraseLine2(l)
+	default:
+		return
 	}
+	// As in xterm, the next character goes in the cursor's cell, not on the
+	// next row.
+	t.pend = false
 }
 
 // insertCells shifts the cells from x right by n, blanking the gap.
@@ -327,17 +406,22 @@ func (t *Terminal) insertCells(l *line, x, n int) {
 	}
 	if t.images != nil {
 		t.images.insert(l.id, x, n, t.cols)
+		if t.images.bound > 0 {
+			if row, ok := t.screenRow(l.id); ok {
+				t.clearCellImages(row, x, x+n)
+			}
+		}
 	}
+	// The shift carries the row's text to the right, so it can now reach the
+	// last column.
+	l.touch(t.cols)
 	copy(l.cells[x+n:], l.cells[x:t.cols-n])
 	if l.hyperlinks != nil {
 		links := *l.hyperlinks
 		copy(links[x+n:], links[x:t.cols-n])
 		clear(links[x : x+n])
 	}
-	blank := t.blankCell()
-	for i := x; i < x+n; i++ {
-		l.cells[i] = blank
-	}
+	l.fill(x, x+n, t.blankCell())
 	if len(l.marks) > 0 {
 		kept := l.marks[:0]
 		for _, m := range l.marks {
@@ -365,17 +449,25 @@ func (t *Terminal) deleteCells(l *line, x, n int) {
 	}
 	if t.images != nil {
 		t.images.deleteCells(l.id, x, n)
+		if t.images.bound > 0 {
+			// The cells from x on all change.
+			if row, ok := t.screenRow(l.id); ok {
+				t.clearCellImages(row, x, t.cols)
+			}
+		}
 	}
 	copy(l.cells[x:], l.cells[x+n:])
+	// A deletion can join the prefix of one tab to the matching suffix of
+	// another. The first surviving cell no longer continues its original tab.
+	if x+n < t.cols && l.cells[x].tab < 0 {
+		l.cells[x].tab = 0
+	}
 	if l.hyperlinks != nil {
 		links := *l.hyperlinks
 		copy(links[x:], links[x+n:])
 		clear(links[t.cols-n:])
 	}
-	blank := t.blankCell()
-	for i := t.cols - n; i < t.cols; i++ {
-		l.cells[i] = blank
-	}
+	l.fill(t.cols-n, t.cols, t.blankCell())
 	if len(l.marks) > 0 {
 		kept := l.marks[:0]
 		for _, m := range l.marks {
@@ -409,7 +501,7 @@ func (t *Terminal) restoreCursor() {
 		t.charsets, t.gl = [4]charset{}, 0
 		return
 	}
-	t.cx, t.cy = min(s.x, t.cols-1), min(s.y, t.rows-1)
+	t.cx, t.cy = min(s.x, t.cols-1), clampInt(s.y, 0, t.rows-1)
 	t.pend, t.pen, t.modes.Origin = s.pend, s.pen, s.origin
 	t.charsets, t.gl = s.charsets, s.gl
 }
@@ -418,7 +510,10 @@ func (t *Terminal) enterAlt(clearScreen bool) {
 	if t.onAlt {
 		return
 	}
+	t.altMainX, t.altMainY = t.cx, t.cy
+	t.mainScreenCleared = false
 	t.onAlt, t.scr, t.modes.AltScreen = true, &t.alt, true
+	t.inputStartSet = false
 	t.view = 0
 	if clearScreen {
 		if t.images != nil {
@@ -432,6 +527,7 @@ func (t *Terminal) enterAlt(clearScreen bool) {
 	}
 	t.top, t.bot = 0, t.rows-1
 	t.pend = false
+	t.generation++
 	t.version++
 }
 
@@ -439,6 +535,7 @@ func (t *Terminal) leaveAlt(clearScreen bool) {
 	if !t.onAlt {
 		return
 	}
+	t.mainScreenCleared = false
 	if clearScreen {
 		if t.images != nil {
 			for _, line := range t.alt.lines {
@@ -452,6 +549,7 @@ func (t *Terminal) leaveAlt(clearScreen bool) {
 	t.onAlt, t.scr, t.modes.AltScreen = false, &t.main, false
 	t.top, t.bot = 0, t.rows-1
 	t.pend = false
+	t.generation++
 	t.version++
 }
 
@@ -461,12 +559,23 @@ func (t *Terminal) softReset() {
 	t.top, t.bot = 0, t.rows-1
 	t.pen = pen{}
 	t.charsets, t.gl = [4]charset{}, 0
-	t.cursor, t.cursorSteady = CursorBlock, false
+	t.cursor, t.cursorSteady = t.defaultCursor, false
+	t.cursorStyled = false
 	t.scr.saved = savedCursor{}
+	t.modifyOtherKeys = 0
 }
 
 func (t *Terminal) setCursorStyle(n int) {
 	t.cursorSteady = n == 2 || n == 4 || n == 6
+	if !t.cursorFromProgram {
+		// The user's shape stands, but a program's steady/blink request still
+		// applies. Leaving cursorStyled false keeps the shape following the
+		// user's own choice.
+		t.cursor = t.defaultCursor
+		t.cursorStyled = false
+		return
+	}
+	t.cursorStyled = true
 	switch n {
 	case 3, 4:
 		t.cursor = CursorUnderline
@@ -508,6 +617,8 @@ func (t *Terminal) setPrivateMode(mode int, set bool) {
 		if !set {
 			t.pend = false
 		}
+	case 80:
+		m.SixelDisplay = set
 	case 25:
 		m.CursorVisible = set
 	case 47:
@@ -572,6 +683,10 @@ func (t *Terminal) setPrivateMode(mode int, set bool) {
 		m.AlternateScroll = set
 	case 2004:
 		m.BracketedPaste = set
+		if !set {
+			t.editReset = true
+			t.EndMultilineInput()
+		}
 	case 2026:
 		t.setSync(set)
 	case 9001:
@@ -606,6 +721,8 @@ func (t *Terminal) modeState(mode int, private bool) int {
 			on = m.Autowrap
 		case 25:
 			on = m.CursorVisible
+		case 80:
+			on = m.SixelDisplay
 		case 47, 1047, 1049:
 			on = m.AltScreen
 		case 1000:
@@ -655,7 +772,7 @@ func (t *Terminal) answerModeQuery(mode int, private bool) {
 	t.send(b)
 }
 
-func (t *Terminal) answerDA1() { t.send(append(t.scratch[:0], "\x1b[?62;22c"...)) }
+func (t *Terminal) answerDA1() { t.send(append(t.scratch[:0], "\x1b[?62;4;22c"...)) }
 
 func (t *Terminal) deviceStatus(private bool) {
 	switch t.arg(0, 0) {

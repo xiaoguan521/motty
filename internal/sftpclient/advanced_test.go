@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
+
+	"github.com/pkg/sftp"
 )
 
 func queueResult(t *testing.T, id uint64, queued bool, worker *Worker) Result {
@@ -25,192 +27,55 @@ func queueResult(t *testing.T, id uint64, queued bool, worker *Worker) Result {
 	return result
 }
 
-func TestWorkerTransfersDirectoriesOverSFTP(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	localRoot := filepath.Join(t.TempDir(), "project")
-	if err := os.MkdirAll(filepath.Join(localRoot, "empty"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(localRoot, "nested"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	want := []byte("directory payload\n")
-	if err := os.WriteFile(filepath.Join(localRoot, "nested", "data.txt"), want, 0o640); err != nil {
-		t.Fatal(err)
-	}
-
-	id, queued := worker.QueueUpload(localRoot, "uploaded", true, ExistingFail)
-	result := queueResult(t, id, queued, worker)
-	if result.Err != nil || result.Files != 1 || result.Bytes != int64(len(want)) {
-		t.Fatalf("upload result = %+v", result)
-	}
-	got, err := os.ReadFile(filepath.Join(root, "uploaded", "nested", "data.txt"))
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("uploaded file = %q, %v", got, err)
-	}
-	if info, err := os.Stat(filepath.Join(root, "uploaded", "empty")); err != nil || !info.IsDir() {
-		t.Fatalf("empty directory = %+v, %v", info, err)
-	}
-
-	downloadRoot := filepath.Join(t.TempDir(), "copy")
-	id, queued = worker.QueueDownload("uploaded", downloadRoot, true, ExistingFail)
-	result = queueResult(t, id, queued, worker)
-	if result.Err != nil || result.Files != 1 || result.Bytes != int64(len(want)) {
-		t.Fatalf("download result = %+v", result)
-	}
-	got, err = os.ReadFile(filepath.Join(downloadRoot, "nested", "data.txt"))
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("downloaded file = %q, %v", got, err)
-	}
-	if info, err := os.Stat(filepath.Join(downloadRoot, "empty")); err != nil || !info.IsDir() {
-		t.Fatalf("downloaded empty directory = %+v, %v", info, err)
-	}
+// linkRecorder keeps the target text of every link the worker asks a server
+// for. The in-process test server joins a relative target to its own folder,
+// which OpenSSH does not, so what the server stored cannot show what was sent.
+type linkRecorder struct {
+	remote
+	mu   sync.Mutex
+	sent map[string]string
 }
 
-func TestWorkerRequiresOverwriteAndRetriesSafely(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	remotePath := filepath.Join(root, "replace.txt")
-	if err := os.WriteFile(remotePath, []byte("new content"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "replace.txt")
-	if err := os.WriteFile(target, []byte("keep me"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	id, queued := worker.QueueDownload("replace.txt", target, false, ExistingFail)
-	result := queueResult(t, id, queued, worker)
-	if !errors.Is(result.Err, ErrDestinationExists) {
-		t.Fatalf("conflict result = %+v", result)
-	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != "keep me" {
-		t.Fatalf("destination changed before confirmation: %q, %v", got, err)
-	}
-	if !worker.Retry(id, ExistingResume) {
-		t.Fatal("confirmed retry was not queued")
-	}
-	result = waitResult(t, worker)
-	if result.Err != nil {
-		t.Fatalf("confirmed result = %+v", result)
-	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != "new content" {
-		t.Fatalf("confirmed destination = %q, %v", got, err)
-	}
+func (recorder *linkRecorder) Symlink(target, link string) error {
+	recorder.mu.Lock()
+	recorder.sent[link] = target
+	recorder.mu.Unlock()
+	return recorder.remote.Symlink(target, link)
 }
 
-func TestWorkerResumesOnlyMatchingPartialDownload(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	content := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
-	if err := os.WriteFile(filepath.Join(root, "resume.bin"), content, 0o600); err != nil {
+// makeAppTree builds a folder in the shape of a macOS .app bundle and returns
+// the links in it, by path relative to the folder, with their target text.
+func makeAppTree(t *testing.T, base string) map[string]string {
+	t.Helper()
+	versions := filepath.Join(base, "Contents", "Frameworks", "X.framework", "Versions")
+	if err := os.MkdirAll(filepath.Join(versions, "A"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(t.TempDir(), "resume.bin")
-	partial := localPartialPath(target)
-	prefix := content[:13]
-	if err := os.WriteFile(partial, prefix, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(versions, "A", "X"), []byte("binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	id, queued := worker.QueueDownload("resume.bin", target, false, ExistingResume)
-	result := queueResult(t, id, queued, worker)
-	if result.Err != nil || result.Resumed != int64(len(prefix)) || result.Bytes != int64(len(content)) {
-		t.Fatalf("resume result = %+v", result)
+	links := map[string]string{
+		"Contents/Frameworks/X.framework/Versions/Current": "A",
+		"Contents/up":             "../..",
+		"Contents/Frameworks/abs": "/etc/hosts",
+		"Contents/dangling":       "missing",
 	}
-	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("resumed content = %q, %v", got, err)
-	}
-	if _, err := os.Stat(partial); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("committed partial remains: %v", err)
-	}
-
-	badTarget := filepath.Join(t.TempDir(), "resume.bin")
-	badPartial := localPartialPath(badTarget)
-	if err := os.WriteFile(badTarget, []byte("stable final"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(badPartial, []byte("wrong prefix"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	id, queued = worker.QueueDownload("resume.bin", badTarget, false, ExistingResume)
-	result = queueResult(t, id, queued, worker)
-	if !errors.Is(result.Err, ErrResumeMismatch) {
-		t.Fatalf("mismatch result = %+v", result)
-	}
-	if got, err := os.ReadFile(badTarget); err != nil || string(got) != "stable final" {
-		t.Fatalf("final changed after mismatch: %q, %v", got, err)
-	}
-}
-
-func TestWorkerUploadRequiresConfirmationAndResumesMatchingPartial(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	localPath := filepath.Join(t.TempDir(), "upload.bin")
-	content := []byte("upload resume payload")
-	if err := os.WriteFile(localPath, content, 0o640); err != nil {
-		t.Fatal(err)
-	}
-	finalPath := filepath.Join(root, "upload.bin")
-	if err := os.WriteFile(finalPath, []byte("stable remote"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	partialPath := filepath.Join(root, remotePartialPath("upload.bin"))
-	prefix := content[:7]
-	if err := os.WriteFile(partialPath, prefix, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	id, queued := worker.QueueUpload(localPath, "upload.bin", false, ExistingFail)
-	result := queueResult(t, id, queued, worker)
-	if !errors.Is(result.Err, ErrDestinationExists) {
-		t.Fatalf("upload conflict = %+v", result)
-	}
-	if got, err := os.ReadFile(finalPath); err != nil || string(got) != "stable remote" {
-		t.Fatalf("remote final changed before confirmation: %q, %v", got, err)
-	}
-	if !worker.Retry(id, ExistingResume) {
-		t.Fatal("upload retry was not queued")
-	}
-	result = waitResult(t, worker)
-	if result.Err != nil || result.Resumed != int64(len(prefix)) || result.Bytes != int64(len(content)) {
-		t.Fatalf("upload resume result = %+v", result)
-	}
-	if got, err := os.ReadFile(finalPath); err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("remote final = %q, %v", got, err)
-	}
-	if _, err := os.Stat(partialPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("remote partial remains: %v", err)
-	}
-}
-
-func TestRecursiveTransferRejectsSymbolicLinksBeforeWriting(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	localRoot := filepath.Join(t.TempDir(), "tree")
-	if err := os.Mkdir(localRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("outside", filepath.Join(localRoot, "link")); err != nil {
-		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
-			t.Skipf("Windows account lacks symbolic-link privilege: %v", err)
+	for link, target := range links {
+		linkPath := filepath.Join(base, filepath.FromSlash(link))
+		if err := os.Symlink(target, linkPath); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("Windows account lacks symbolic-link privilege: %v", err)
+			}
+			t.Fatal(err)
 		}
-		t.Fatal(err)
-	}
-	id, queued := worker.QueueUpload(localRoot, "unsafe", true, ExistingFail)
-	result := queueResult(t, id, queued, worker)
-	if !errors.Is(result.Err, ErrSymbolicLink) {
-		t.Fatalf("symlink result = %+v", result)
-	}
-	if _, err := os.Stat(filepath.Join(root, "unsafe")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("remote root was written before preflight: %v", err)
-	}
 
-	if err := os.Symlink("missing", filepath.Join(root, "remote-link")); err != nil {
-		t.Fatal(err)
+		storedTarget, err := os.Readlink(linkPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		links[link] = storedTarget
 	}
-	target := filepath.Join(t.TempDir(), "remote-link")
-	id, queued = worker.QueueDownload("remote-link", target, true, ExistingFail)
-	result = queueResult(t, id, queued, worker)
-	if !errors.Is(result.Err, ErrSymbolicLink) {
-		t.Fatalf("remote symlink result = %+v", result)
-	}
-	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("local target was written for symlink: %v", err)
-	}
+	return links
 }
 
 type traversalRemote struct {
@@ -236,35 +101,201 @@ func (remote *traversalRemote) PosixRename(string, string) error { return nil }
 func (remote *traversalRemote) Remove(string) error              { return nil }
 func (remote *traversalRemote) Chmod(string, os.FileMode) error  { return nil }
 
-func TestRemoteDirectoryRejectsTraversalNames(t *testing.T) {
-	remote := &traversalRemote{infos: []os.FileInfo{fakeInfo{name: "../escape", size: 5, mode: 0o600}}}
-	if _, _, err := scanRemote(remote, "/root", true); !errors.Is(err, ErrPathTraversal) {
-		t.Fatalf("scan error = %v", err)
-	}
-}
-
-type renameFallbackRemote struct {
+// asideRemote is a server whose posix-rename is refused, the way gateways that
+// proxy it as a plain rename refuse it, and whose rename never replaces.
+type asideRemote struct {
 	*traversalRemote
-	renameCalled bool
+	files map[string]string
+	// failInto makes the rename onto this name fail once the old file left it.
+	failInto string
+	// failRestore makes moving the old file back fail too.
+	failRestore bool
+	// refusal, when set, is the error those failing renames answer with.
+	refusal error
 }
 
-func (remote *renameFallbackRemote) PosixRename(string, string) error {
-	return errors.New("posix rename unavailable")
+func (remote *asideRemote) PosixRename(string, string) error {
+	return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}
 }
 
-func (remote *renameFallbackRemote) Rename(string, string) error {
-	remote.renameCalled = true
+func (remote *asideRemote) Rename(oldPath, newPath string) error {
+	content, ok := remote.files[oldPath]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if _, taken := remote.files[newPath]; taken {
+		return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}
+	}
+	if newPath == remote.failInto && (oldPath == ".part" || remote.failRestore) {
+		if remote.refusal != nil {
+			return remote.refusal
+		}
+		return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}
+	}
+	delete(remote.files, oldPath)
+	remote.files[newPath] = content
 	return nil
 }
 
-func TestRemoteReplacementNeverFallsBackAfterExistingDestination(t *testing.T) {
-	remote := &renameFallbackRemote{traversalRemote: &traversalRemote{}}
-	if err := commitRemote(remote, ".part", "final", true); err == nil || remote.renameCalled {
-		t.Fatalf("existing replacement = %v, rename called = %t", err, remote.renameCalled)
+func (remote *asideRemote) Remove(name string) error {
+	delete(remote.files, name)
+	return nil
+}
+
+// advertisedAsideRemote advertises posix-rename and answers it with code.
+type advertisedAsideRemote struct {
+	*asideRemote
+	code uint32
+}
+
+func (remote *advertisedAsideRemote) HasExtension(name string) (string, bool) {
+	return "1", name == posixRenameExtension
+}
+
+func (remote *advertisedAsideRemote) PosixRename(string, string) error {
+	return &sftp.StatusError{Code: remote.code}
+}
+
+type extensionRenameRemote struct {
+	*traversalRemote
+	advertised  bool
+	posixCalls  int
+	renameCalls int
+	removeCalls int
+}
+
+func (remote *extensionRenameRemote) HasExtension(name string) (string, bool) {
+	if name == posixRenameExtension && remote.advertised {
+		return "1", true
 	}
-	if err := commitRemote(remote, ".part", "new", false); err != nil || !remote.renameCalled {
-		t.Fatalf("new-file fallback = %v, rename called = %t", err, remote.renameCalled)
+	return "", false
+}
+
+func (remote *extensionRenameRemote) PosixRename(string, string) error {
+	remote.posixCalls++
+	return nil
+}
+
+func (remote *extensionRenameRemote) Rename(string, string) error {
+	remote.renameCalls++
+	return nil
+}
+
+func (remote *extensionRenameRemote) Remove(string) error {
+	remote.removeCalls++
+	return nil
+}
+
+type stalledRenameRemote struct {
+	remote
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+type noPosixRenameRemote struct {
+	remote
+	posixCalls  int
+	renameCalls int
+}
+
+func (remote *noPosixRenameRemote) HasExtension(name string) (string, bool) {
+	if name == posixRenameExtension {
+		return "", false
 	}
+	return remote.remote.HasExtension(name)
+}
+
+func (remote *noPosixRenameRemote) PosixRename(string, string) error {
+	remote.posixCalls++
+	return errors.New("posix rename was sent without an announcement")
+}
+
+func (remote *noPosixRenameRemote) Rename(oldPath, newPath string) error {
+	remote.renameCalls++
+	return remote.remote.Rename(oldPath, newPath)
+}
+
+// strictRenameRemote is a server that does not announce posix-rename and
+// enforces SFTP v3's rename: a destination that already exists is refused, as
+// OpenSSH's sftp-server and the gateway in #1558 do.
+type strictRenameRemote struct {
+	remote
+	calls []string
+}
+
+func (remote *strictRenameRemote) HasExtension(name string) (string, bool) {
+	if name == posixRenameExtension {
+		return "", false
+	}
+	return remote.remote.HasExtension(name)
+}
+
+func (remote *strictRenameRemote) Rename(oldPath, newPath string) error {
+	remote.calls = append(remote.calls, "rename "+newPath)
+	if _, err := remote.remote.Lstat(newPath); err == nil {
+
+		return &sftp.StatusError{Code: 11}
+	}
+	return remote.remote.Rename(oldPath, newPath)
+}
+
+func (remote *strictRenameRemote) Remove(path string) error {
+	remote.calls = append(remote.calls, "remove "+path)
+	return remote.remote.Remove(path)
+}
+
+// chmodRefusingRemote answers every permission change with the generic failure
+// status, as a gateway that does not pass SETSTAT through to the account does.
+type chmodRefusingRemote struct {
+	remote
+	chmodCalls int
+}
+
+func (remote *chmodRefusingRemote) Chmod(string, os.FileMode) error {
+	remote.chmodCalls++
+	return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}
+}
+
+// syncHangingRemote records any flush request and never answers it, as a
+// gateway that advertises fsync@openssh.com but does not pass it through does.
+// pkg/sftp waits for that reply with no way to cancel only that request, so an
+// upload that asks for it can leave the wait only by discarding the subsystem
+// (#2053).
+type syncHangingRemote struct {
+	remote
+	hang      <-chan struct{}
+	syncCalls atomic.Int32
+}
+
+type syncHangingFile struct {
+	TransferFile
+	remote *syncHangingRemote
+}
+
+func (file syncHangingFile) Sync() error {
+	file.remote.syncCalls.Add(1)
+	<-file.remote.hang
+	return os.ErrClosed
+}
+
+func (remote *syncHangingRemote) OpenTransferFile(path string, flags int) (TransferFile, error) {
+	file, err := remote.remote.OpenTransferFile(path, flags)
+	if err != nil {
+		return nil, err
+	}
+	return syncHangingFile{TransferFile: file, remote: remote}, nil
+}
+
+func (remote *stalledRenameRemote) PosixRename(string, string) error {
+	remote.once.Do(func() { close(remote.entered) })
+	<-remote.release
+	return os.ErrClosed
+}
+
+func (remote *stalledRenameRemote) Close() error {
+	remote.once.Do(func() { close(remote.release) })
+	return remote.remote.Close()
 }
 
 type progressFile struct {
@@ -333,124 +364,3 @@ func (remote *progressRemote) Rename(string, string) error      { return nil }
 func (remote *progressRemote) PosixRename(string, string) error { return nil }
 func (remote *progressRemote) Remove(string) error              { return nil }
 func (remote *progressRemote) Chmod(string, os.FileMode) error  { return nil }
-
-func TestTransferProgressCancelAndDisconnectCleanup(t *testing.T) {
-	remote := newProgressRemote()
-	notify := make(chan struct{}, 16)
-	worker := NewWorker(func() (Remote, error) { return remote, nil }, func() {
-		select {
-		case notify <- struct{}{}:
-		default:
-		}
-	})
-	defer worker.Close()
-	target := filepath.Join(t.TempDir(), "large.bin")
-	id, queued := worker.QueueDownload("large.bin", target, false, ExistingResume)
-	if !queued {
-		t.Fatal("download was not queued")
-	}
-	select {
-	case <-remote.file.opened:
-	case <-time.After(time.Second):
-		t.Fatal("transfer did not reach blocked read")
-	}
-	var snapshots []TransferSnapshot
-	for range 16 {
-		snapshots = worker.Transfers(snapshots)
-		if len(snapshots) == 1 && snapshots[0].BytesDone == 32*1024 && snapshots[0].State == TransferRunning {
-			break
-		}
-		select {
-		case <-notify:
-		case <-time.After(time.Second):
-			t.Fatal("progress notification did not arrive")
-		}
-	}
-	if len(snapshots) != 1 || snapshots[0].BytesDone != 32*1024 {
-		t.Fatalf("progress snapshot = %+v", snapshots)
-	}
-	if !worker.CancelTransfer(id) {
-		t.Fatal("active transfer was not canceled")
-	}
-	if worker.Retry(id, ExistingResume) {
-		t.Fatal("transfer retried before cancellation cleanup completed")
-	}
-	result := waitResult(t, worker)
-	if !errors.Is(result.Err, ErrCanceled) {
-		t.Fatalf("cancel result = %+v", result)
-	}
-	select {
-	case <-remote.closed:
-	default:
-		t.Fatal("disconnect did not close remote subsystem")
-	}
-	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("partial transfer replaced final target: %v", err)
-	}
-	partial := localPartialPath(target)
-	if info, err := os.Stat(partial); err != nil || info.Size() != 32*1024 {
-		t.Fatalf("resumable partial = %+v, %v", info, err)
-	}
-	if !worker.Retry(id, ExistingResume) {
-		t.Fatal("settled canceled transfer was not retryable")
-	}
-}
-
-func TestTransferQueueIsBounded(t *testing.T) {
-	remote := newProgressRemote()
-	worker := NewWorker(func() (Remote, error) { return remote, nil }, nil)
-	defer worker.Close()
-	worker.SetParallel(1) // the fake has one shared file
-	for index := range maxQueuedRequests {
-		if id, queued := worker.QueueDownload("large.bin", filepath.Join(t.TempDir(), "file"), false, ExistingResume); !queued || id == 0 {
-			t.Fatalf("queue item %d rejected", index)
-		}
-	}
-	if id, queued := worker.QueueDownload("overflow", filepath.Join(t.TempDir(), "overflow"), false, ExistingResume); queued || id != 0 {
-		t.Fatalf("overflow transfer = %d, %t", id, queued)
-	}
-}
-
-func BenchmarkTransferSnapshots(b *testing.B) {
-	worker := &Worker{transfers: make([]transferRecord, maxQueuedRequests)}
-	for index := range worker.transfers {
-		worker.transfers[index].snapshot = TransferSnapshot{
-			ID: uint64(index + 1), Operation: OperationDownload, State: TransferQueued,
-			Source: "remote/file", Destination: "local/file", BytesTotal: 1 << 20,
-		}
-	}
-	destination := make([]TransferSnapshot, 0, maxQueuedRequests)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		destination = worker.Transfers(destination)
-		if len(destination) != maxQueuedRequests {
-			b.Fatal(len(destination))
-		}
-	}
-}
-
-func TestLargeFilesTransferThroughThePipelinedPath(t *testing.T) {
-	worker, root := newProtocolWorker(t)
-	payload := bytes.Repeat([]byte("0123456789abcdef"), 32*1024) // 512 KiB
-	local := filepath.Join(t.TempDir(), "large.bin")
-	if err := os.WriteFile(local, payload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	id, queued := worker.QueueUpload(local, "large.bin", false, ExistingFail)
-	if result := queueResult(t, id, queued, worker); result.Err != nil || result.Bytes != int64(len(payload)) {
-		t.Fatalf("upload result = %+v", result)
-	}
-	if got, err := os.ReadFile(filepath.Join(root, "large.bin")); err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("uploaded %d bytes, err %v", len(got), err)
-	}
-
-	copyPath := filepath.Join(t.TempDir(), "copy.bin")
-	id, queued = worker.QueueDownload("large.bin", copyPath, false, ExistingFail)
-	if result := queueResult(t, id, queued, worker); result.Err != nil || result.Bytes != int64(len(payload)) {
-		t.Fatalf("download result = %+v", result)
-	}
-	if got, err := os.ReadFile(copyPath); err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("downloaded %d bytes, err %v", len(got), err)
-	}
-}

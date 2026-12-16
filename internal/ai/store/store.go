@@ -4,7 +4,9 @@
 //
 // Security notes: provider API keys are not stored here any more. They live in
 // the encrypted saved-passwords vault; the store only remembers whether a
-// provider has one (Provider.HasKey). The legacy api_key column of schema v1
+// provider has one (Provider.HasKey). Provider proxy passwords are kept the
+// same way (Provider.HasProxyPassword); the proxy URL itself keeps only the
+// address and user name. The legacy api_key column of schema v1
 // is kept so old databases can be migrated, but nothing writes it, and
 // LegacyKeys/ClearLegacyKey let the caller move and wipe what is left. The
 // file and its parent directory are created with owner-only permissions
@@ -27,6 +29,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,7 +56,7 @@ var (
 
 // Limits.
 const (
-	MaxTextBytes  = 1 << 20 // per message text, reasoning and tool JSON
+	MaxTextBytes  = 16 << 20 // per message text, reasoning and tool JSON
 	MaxTitleBytes = 256
 	// DefaultListLimit applies when Conversations gets limit <= 0.
 	DefaultListLimit = 200
@@ -75,7 +78,7 @@ func (e *LimitError) Error() string {
 // Is makes errors.Is(err, ErrTooLarge) true.
 func (e *LimitError) Is(target error) bool { return target == ErrTooLarge }
 
-const schemaVersion = 6
+const schemaVersion = 15
 
 var migrations = [...]string{
 	// version 1
@@ -139,6 +142,43 @@ var migrations = [...]string{
 	// version 6: an OpenAI-compatible provider may speak the Responses API
 	// instead of Chat Completions. The empty value keeps Chat Completions.
 	`ALTER TABLE providers ADD COLUMN api_format TEXT NOT NULL DEFAULT '';`,
+	// version 7: an optional models_url for providers where model listing is at
+	// a different path than completion requests.
+	`ALTER TABLE providers ADD COLUMN models_url TEXT NOT NULL DEFAULT '';`,
+	// version 8: reasoning effort configuration per model.
+	`ALTER TABLE models ADD COLUMN reasoning_enabled INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE models ADD COLUMN reasoning_levels TEXT NOT NULL DEFAULT '';
+	ALTER TABLE models ADD COLUMN reasoning_default TEXT NOT NULL DEFAULT '';`,
+	// version 9: an HTTP or SOCKS proxy for one provider's requests. The URL
+	// never carries a password; has_proxy_password says the vault holds one.
+	`ALTER TABLE providers ADD COLUMN proxy_url TEXT NOT NULL DEFAULT '';
+	ALTER TABLE providers ADD COLUMN has_proxy_password INTEGER NOT NULL DEFAULT 0;`,
+	// version 10: metadata for models discovered from the Codex catalog.
+	`ALTER TABLE models ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+	ALTER TABLE models ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0;`,
+	// version 11: models explicitly added by the user.
+	`ALTER TABLE models ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;`,
+	// version 12: remember each provider's selection and keep the built-in CLI option.
+	`ALTER TABLE providers ADD COLUMN selected_model TEXT NOT NULL DEFAULT '';
+	UPDATE providers SET selected_model=COALESCE((SELECT value FROM settings WHERE key='default_model.name'), '')
+		WHERE id=(SELECT value FROM settings WHERE key='default_model.provider');
+	INSERT OR IGNORE INTO models(provider_id,name,enabled)
+		SELECT id,'default',1 FROM providers WHERE kind LIKE '%-cli';`,
+	// version 13: last successful model catalog refresh.
+	`ALTER TABLE providers ADD COLUMN models_refreshed_at INTEGER NOT NULL DEFAULT 0;`,
+	// version 14: a connection edit invalidates even a nonempty cached catalog.
+	`ALTER TABLE providers ADD COLUMN models_invalidated INTEGER NOT NULL DEFAULT 0;`,
+	// version 15: provider-side sessions created while answering a conversation,
+	// so renaming the conversation can rename them in the provider's own history.
+	`CREATE TABLE conversation_sessions (
+		conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+		provider_id     TEXT NOT NULL,
+		provider_kind   TEXT NOT NULL,
+		session_id      TEXT NOT NULL,
+		created         INTEGER NOT NULL,
+		PRIMARY KEY (conversation_id, session_id)
+	);
+	CREATE INDEX conversation_sessions_conversation ON conversation_sessions(conversation_id, created);`,
 }
 
 const sqliteMagic = "SQLite format 3\x00"
@@ -314,6 +354,9 @@ const (
 	KindClaudeCLI   = "claude-code-cli"
 	KindCodexCLI    = "codex-cli"
 	KindOpenCodeCLI = "opencode-cli"
+	KindPiCLI       = "pi-cli"
+	KindQoderCLI    = "qoder-cli"
+	KindCursorCLI   = "cursor-cli"
 )
 
 // Authentication styles of an Anthropic provider. The empty value means the
@@ -342,31 +385,42 @@ func ValidAPIFormat(format string) bool {
 }
 
 func IsCLIKind(kind string) bool {
-	return kind == KindClaudeCLI || kind == KindCodexCLI || kind == KindOpenCodeCLI
+	return kind == KindClaudeCLI || kind == KindCodexCLI || kind == KindOpenCodeCLI || kind == KindPiCLI || kind == KindQoderCLI || kind == KindCursorCLI
 }
 
 func ValidProviderKind(kind string) bool {
 	return kind == KindOpenAI || kind == KindAnthropic || IsCLIKind(kind)
 }
 
-// Provider is a configured model endpoint. The API key is not persisted by
-// the store: HasKey says a key exists in the vault, and APIKey is an in-memory
-// field the caller fills from the vault (Providers always leaves it empty).
+// Provider is a configured model endpoint. The API key and proxy password are
+// not persisted by the store: HasKey and HasProxyPassword say a secret exists in
+// the vault, and APIKey/ProxyPassword are in-memory fields the caller fills from
+// the vault (Providers always leaves them empty).
 type Provider struct {
-	ID      string
-	Name    string
-	Kind    string
-	BaseURL string
-	CLIPath string // Machine-local; never included in provider sync records.
-	APIKey  string
-	HasKey  bool
-	Enabled bool
+	ID        string
+	Name      string
+	Kind      string
+	BaseURL   string
+	ModelsURL string
+	// ProxyURL is the provider's own outbound proxy: http, https, socks5 or
+	// socks5h. Empty keeps the existing environment/system proxy behavior. A
+	// password in the URL is moved to the vault, so it never reaches the
+	// database or a sync record; HasProxyPassword says the vault holds one.
+	ProxyURL         string
+	CLIPath          string // Machine-local; never included in provider sync records.
+	APIKey           string
+	HasKey           bool
+	ProxyPassword    string // In-memory only; filled from the vault when needed.
+	HasProxyPassword bool
+	Enabled          bool
 	// AuthStyle selects the Anthropic request header. Empty has the historical
 	// meaning: x-api-key for Anthropic, bearer for OpenAI-compatible endpoints.
 	AuthStyle string
 	// APIFormat selects the OpenAI-compatible request protocol. Empty has the
 	// historical meaning: Chat Completions. Anthropic providers have none.
-	APIFormat string
+	APIFormat         string
+	ModelsRefreshedAt time.Time
+	ModelsInvalidated bool
 }
 
 func (p Provider) redacted() string {
@@ -374,8 +428,8 @@ func (p Provider) redacted() string {
 	if p.APIKey != "" {
 		key = "<redacted>"
 	}
-	return fmt.Sprintf("Provider{ID:%q Name:%q Kind:%q BaseURL:%q AuthStyle:%q APIFormat:%q APIKey:%q HasKey:%t Enabled:%t}",
-		p.ID, p.Name, p.Kind, p.BaseURL, p.AuthStyle, p.APIFormat, key, p.HasKey, p.Enabled)
+	return fmt.Sprintf("Provider{ID:%q Name:%q Kind:%q BaseURL:%q ModelsURL:%q ProxyURL:%q AuthStyle:%q APIFormat:%q APIKey:%q HasKey:%t HasProxyPassword:%t Enabled:%t}",
+		p.ID, p.Name, p.Kind, p.BaseURL, p.ModelsURL, p.ProxyURL, p.AuthStyle, p.APIFormat, key, p.HasKey, p.HasProxyPassword, p.Enabled)
 }
 
 // String implements fmt.Stringer and hides the API key.
@@ -385,13 +439,27 @@ func (p Provider) String() string { return p.redacted() }
 func (p Provider) GoString() string { return p.redacted() }
 
 // SaveProvider inserts or updates a provider by ID. It never writes the API
-// key; a legacy plaintext key already in the row is left for ClearLegacyKey.
+// key or proxy password; a legacy plaintext key already in the row is left for
+// ClearLegacyKey.
 func (s *Store) SaveProvider(p Provider) error {
+	return s.saveProvider(p, false)
+}
+
+// UpdateProviderConnection saves a provider and invalidates its cached catalog.
+func (s *Store) UpdateProviderConnection(p Provider) error {
+	return s.saveProvider(p, true)
+}
+
+// saveProvider writes the provider and any catalog invalidation atomically.
+func (s *Store) saveProvider(p Provider, invalidateCatalog bool) error {
 	if p.ID == "" || !ValidProviderKind(p.Kind) {
 		return fmt.Errorf("%w: provider needs an id and a supported kind", ErrInvalid)
 	}
-	if IsCLIKind(p.Kind) && (p.BaseURL != "" || p.APIKey != "" || p.HasKey || p.AuthStyle != "" || p.APIFormat != "") {
+	if IsCLIKind(p.Kind) && (p.BaseURL != "" || p.ModelsURL != "" || p.ProxyURL != "" || p.APIKey != "" || p.HasKey || p.ProxyPassword != "" || p.HasProxyPassword || p.AuthStyle != "" || p.APIFormat != "") {
 		return fmt.Errorf("%w: CLI providers use their own authentication", ErrInvalid)
+	}
+	if p.HasProxyPassword && p.ProxyURL == "" {
+		return fmt.Errorf("%w: a proxy password needs a proxy URL", ErrInvalid)
 	}
 	if !ValidAuthStyle(p.AuthStyle) {
 		return fmt.Errorf("%w: unsupported authentication style", ErrInvalid)
@@ -411,17 +479,25 @@ func (s *Store) SaveProvider(p Provider) error {
 	if p.Kind != KindOpenAI || apiFormat == APIFormatChat {
 		apiFormat = ""
 	}
-	_, err := s.db.Exec(`INSERT INTO providers(id,name,kind,base_url,api_key,has_key,enabled,cli_path,auth_style,api_format) VALUES(?,?,?,?,'',?,?,?,?,?)
+	return s.tx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO providers(id,name,kind,base_url,models_url,proxy_url,api_key,has_key,has_proxy_password,enabled,cli_path,auth_style,api_format) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-		base_url=excluded.base_url, has_key=excluded.has_key, enabled=excluded.enabled,
-		cli_path=excluded.cli_path, auth_style=excluded.auth_style, api_format=excluded.api_format`,
-		p.ID, p.Name, p.Kind, p.BaseURL, b2i(p.HasKey), b2i(p.Enabled), p.CLIPath, authStyle, apiFormat)
-	return wrapDB(err)
+		base_url=excluded.base_url, models_url=excluded.models_url, proxy_url=excluded.proxy_url,
+		has_key=excluded.has_key, has_proxy_password=excluded.has_proxy_password, enabled=excluded.enabled,
+		cli_path=excluded.cli_path, auth_style=excluded.auth_style, api_format=excluded.api_format,
+		models_refreshed_at=CASE WHEN ? THEN 0 ELSE providers.models_refreshed_at END,
+		models_invalidated=CASE WHEN ? THEN 1 ELSE providers.models_invalidated END`,
+			p.ID, p.Name, p.Kind, p.BaseURL, p.ModelsURL, p.ProxyURL, b2i(p.HasKey), b2i(p.HasProxyPassword), b2i(p.Enabled), p.CLIPath, authStyle, apiFormat, invalidateCatalog, invalidateCatalog)
+		if err == nil && IsCLIKind(p.Kind) {
+			_, err = tx.Exec(insertCLIDefaultSQL, p.ID)
+		}
+		return wrapDB(err)
+	})
 }
 
 // Providers lists all providers ordered by name then ID.
 func (s *Store) Providers() ([]Provider, error) {
-	rows, err := s.db.Query(`SELECT id,name,kind,base_url,has_key,enabled,cli_path,auth_style,api_format FROM providers ORDER BY name, id`)
+	rows, err := s.db.Query(`SELECT id,name,kind,base_url,models_url,proxy_url,has_key,has_proxy_password,enabled,cli_path,auth_style,api_format,models_refreshed_at,models_invalidated FROM providers ORDER BY name, id`)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
@@ -429,12 +505,18 @@ func (s *Store) Providers() ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		var hk, en int
-		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &hk, &en, &p.CLIPath, &p.AuthStyle, &p.APIFormat); err != nil {
+		var hk, hpk, en, invalidated int
+		var refreshedAt int64
+		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.ModelsURL, &p.ProxyURL, &hk, &hpk, &en, &p.CLIPath, &p.AuthStyle, &p.APIFormat, &refreshedAt, &invalidated); err != nil {
 			return nil, wrapDB(err)
 		}
+		if refreshedAt != 0 {
+			p.ModelsRefreshedAt = toTime(refreshedAt)
+		}
 		p.HasKey = hk != 0
+		p.HasProxyPassword = hpk != 0
 		p.Enabled = en != 0
+		p.ModelsInvalidated = invalidated != 0
 		out = append(out, p)
 	}
 	return out, wrapDB(rows.Err())
@@ -474,20 +556,134 @@ func (s *Store) DeleteProvider(id string) error {
 
 // ---- models ----
 
-// Model is a model offered by a provider.
-type Model struct {
-	ProviderID string
-	Name       string
-	Enabled    bool
+// ReasoningConfig defines the reasoning effort levels supported by a model.
+type ReasoningConfig struct {
+	Levels  []string `json:"levels"`
+	Default string   `json:"default"`
 }
 
-// SaveModels replaces the model set of a provider.
+func (rc *ReasoningConfig) validate() error {
+	if rc == nil {
+		return nil
+	}
+	if len(rc.Levels) == 0 {
+		return fmt.Errorf("%w: reasoning levels cannot be empty when enabled", ErrInvalid)
+	}
+	for _, l := range rc.Levels {
+		if l == "" {
+			return fmt.Errorf("%w: reasoning level cannot be empty", ErrInvalid)
+		}
+	}
+	if rc.Default != "" && !slices.Contains(rc.Levels, rc.Default) {
+		return fmt.Errorf("%w: default reasoning level %q not in levels", ErrInvalid, rc.Default)
+	}
+	return nil
+}
+
+// EffectiveLevel resolves the reasoning level given an optional user override.
+func (rc *ReasoningConfig) EffectiveLevel(override string) (string, bool) {
+	if rc == nil || len(rc.Levels) == 0 {
+		return "", false
+	}
+	if override != "" && slices.Contains(rc.Levels, override) {
+		return override, true
+	}
+	if rc.Default != "" {
+		return rc.Default, true
+	}
+	return rc.Levels[0], true
+}
+
+func decodeReasoningConfig(levels, def string) (*ReasoningConfig, error) {
+	if levels == "" {
+		return nil, nil
+	}
+	parts := strings.Split(levels, ",")
+	var cleaned []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, p)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil, nil
+	}
+	cfg := &ReasoningConfig{
+		Levels:  cleaned,
+		Default: strings.TrimSpace(def),
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Model is a model offered by a provider.
+type Model struct {
+	ProviderID        string
+	Name              string
+	DisplayName       string
+	Enabled           bool
+	Discovered        bool
+	Manual            bool
+	Reasoning         *ReasoningConfig
+	ReasoningDisabled bool
+}
+
+const insertCLIDefaultSQL = `INSERT OR IGNORE INTO models(provider_id,name,enabled) VALUES(?,'default',1)`
+
+// SaveModels replaces the model set of a provider and retains its built-in CLI option.
 func (s *Store) SaveModels(providerID string, models []Model) error {
+	return s.SaveModelCatalog(providerID, models, time.Time{})
+}
+
+// SaveModelCatalog records a successful refresh together with the replacement models.
+// A zero timestamp keeps the previous refresh time.
+func (s *Store) SaveModelCatalog(providerID string, models []Model, refreshedAt time.Time) error {
 	return s.tx(func(tx *sql.Tx) error {
-		var one int
-		if err := tx.QueryRow(`SELECT 1 FROM providers WHERE id=?`, providerID).Scan(&one); err != nil {
+		var kind string
+		var selectedExisted bool
+		if err := tx.QueryRow(`SELECT kind, EXISTS(
+			SELECT 1 FROM models WHERE provider_id=providers.id AND name=providers.selected_model
+		) FROM providers WHERE id=?`, providerID).Scan(&kind, &selectedExisted); err != nil {
 			return wrapDB(err)
 		}
+		// The reasoning declaration belongs to the user or cached configuration,
+		// keep it for every model still in the new set if not explicitly passed.
+		type oldReasoning struct {
+			cfg      *ReasoningConfig
+			disabled bool
+		}
+		old := map[string]oldReasoning{}
+		rows, rerr := tx.Query(`SELECT name, reasoning_enabled, reasoning_levels, reasoning_default
+			FROM models WHERE provider_id=? AND reasoning_enabled<>0`, providerID)
+		if rerr != nil {
+			return wrapDB(rerr)
+		}
+		for rows.Next() {
+			var name, levels, def string
+			var rEn int
+			if err := rows.Scan(&name, &rEn, &levels, &def); err != nil {
+				rows.Close()
+				return wrapDB(err)
+			}
+			if rEn == -1 {
+				old[name] = oldReasoning{disabled: true}
+			} else if rEn == 1 {
+				cfg, err := decodeReasoningConfig(levels, def)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				old[name] = oldReasoning{cfg: cfg}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return wrapDB(err)
+		}
+
 		if _, err := tx.Exec(`DELETE FROM models WHERE provider_id=?`, providerID); err != nil {
 			return wrapDB(err)
 		}
@@ -495,10 +691,43 @@ func (s *Store) SaveModels(providerID string, models []Model) error {
 			if m.Name == "" {
 				return fmt.Errorf("%w: empty model name", ErrInvalid)
 			}
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO models(provider_id,name,enabled) VALUES(?,?,?)`,
-				providerID, m.Name, b2i(m.Enabled)); err != nil {
+			if r, ok := old[m.Name]; ok && m.Reasoning == nil && !m.ReasoningDisabled {
+				m.Reasoning = r.cfg
+				m.ReasoningDisabled = r.disabled
+			}
+			reasoningEnabled, levels, def := 0, "", ""
+			if m.ReasoningDisabled {
+				reasoningEnabled = -1
+			} else if m.Reasoning != nil {
+				if err := m.Reasoning.validate(); err != nil {
+					return err
+				}
+				reasoningEnabled, levels, def = 1, strings.Join(m.Reasoning.Levels, ","), m.Reasoning.Default
+			}
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO models(provider_id,name,enabled,reasoning_enabled,reasoning_levels,reasoning_default,display_name,discovered,manual) VALUES(?,?,?,?,?,?,?,?,?)`,
+				providerID, m.Name, b2i(m.Enabled), reasoningEnabled, levels, def, m.DisplayName, b2i(m.Discovered), b2i(m.Manual)); err != nil {
 				return wrapDB(err)
 			}
+		}
+		if IsCLIKind(kind) {
+			if _, err := tx.Exec(insertCLIDefaultSQL, providerID); err != nil {
+				return wrapDB(err)
+			}
+		}
+		// Older databases can have a selected model without a catalog row.
+		// Only clear a selection when this replacement actually removed it.
+		if selectedExisted {
+			_, err := tx.Exec(`UPDATE providers SET selected_model=''
+				WHERE id=? AND NOT EXISTS (
+					SELECT 1 FROM models WHERE provider_id=providers.id AND name=providers.selected_model
+				)`, providerID)
+			if err != nil {
+				return wrapDB(err)
+			}
+		}
+		if !refreshedAt.IsZero() {
+			_, err := tx.Exec(`UPDATE providers SET models_refreshed_at=?, models_invalidated=0 WHERE id=?`, refreshedAt.UnixNano(), providerID)
+			return wrapDB(err)
 		}
 		return nil
 	})
@@ -506,7 +735,7 @@ func (s *Store) SaveModels(providerID string, models []Model) error {
 
 // Models lists all models ordered by provider then name.
 func (s *Store) Models() ([]Model, error) {
-	rows, err := s.db.Query(`SELECT provider_id,name,enabled FROM models ORDER BY provider_id, name`)
+	rows, err := s.db.Query(`SELECT provider_id,name,enabled,reasoning_enabled,reasoning_levels,reasoning_default,display_name,discovered,manual FROM models ORDER BY provider_id, name`)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
@@ -514,14 +743,33 @@ func (s *Store) Models() ([]Model, error) {
 	var out []Model
 	for rows.Next() {
 		var m Model
-		var en int
-		if err := rows.Scan(&m.ProviderID, &m.Name, &en); err != nil {
+		var en, rEn, discovered, manual int
+		var levels, def string
+		if err := rows.Scan(&m.ProviderID, &m.Name, &en, &rEn, &levels, &def, &m.DisplayName, &discovered, &manual); err != nil {
 			return nil, wrapDB(err)
 		}
 		m.Enabled = en != 0
+		m.Discovered, m.Manual = discovered != 0, manual != 0
+		if rEn == 1 {
+			m.Reasoning, _ = decodeReasoningConfig(levels, def)
+		} else if rEn == -1 {
+			m.ReasoningDisabled = true
+		}
 		out = append(out, m)
 	}
 	return out, wrapDB(rows.Err())
+}
+
+// DeleteManualModel removes a model explicitly added by the user.
+func (s *Store) DeleteManualModel(providerID, name string) error {
+	res, err := s.db.Exec(`DELETE FROM models WHERE provider_id=? AND name=? AND manual=1`, providerID, name)
+	if err != nil {
+		return wrapDB(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetModelEnabled toggles one model; ErrNotFound if it does not exist.
@@ -536,37 +784,103 @@ func (s *Store) SetModelEnabled(providerID, name string, enabled bool) error {
 	return nil
 }
 
-const (
-	keyDefaultProvider = "default_model.provider"
-	keyDefaultModel    = "default_model.name"
-)
+// SetModelReasoning updates reasoning configuration for one model; ErrNotFound if it does not exist.
+// disabled=true forces the model not to use reasoning.
+// disabled=false and cfg!=nil sets custom reasoning levels.
+// disabled=false and cfg==nil resets the model to auto detection.
+func (s *Store) SetModelReasoning(providerID, name string, cfg *ReasoningConfig, disabled bool) error {
+	if !disabled && cfg != nil {
+		if err := cfg.validate(); err != nil {
+			return err
+		}
+	}
+	enabled, levels, def := 0, "", ""
+	if disabled {
+		enabled = -1
+	} else if cfg != nil {
+		enabled = 1
+		levels = strings.Join(cfg.Levels, ",")
+		def = cfg.Default
+	}
+	res, err := s.db.Exec(`UPDATE models SET reasoning_enabled=?, reasoning_levels=?, reasoning_default=? WHERE provider_id=? AND name=?`,
+		enabled, levels, def, providerID, name)
+	if err != nil {
+		return wrapDB(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
 
-// DefaultModel returns the default model selection, ok=false if unset.
+// Keep the existing settings key so saved provider choices carry over.
+const keyDefaultProvider = "default_model.provider"
+
+// DefaultModel returns the preferred provider's explicit model selection.
 func (s *Store) DefaultModel() (providerID, name string, ok bool, err error) {
-	providerID, ok1, err := s.Setting(keyDefaultProvider)
+	providerID, selections, err := s.ModelSelections()
 	if err != nil {
 		return "", "", false, err
 	}
-	name, ok2, err := s.Setting(keyDefaultModel)
-	if err != nil {
-		return "", "", false, err
-	}
-	if !ok1 || !ok2 {
+	name = selections[providerID]
+	if name == "" {
 		return "", "", false, nil
 	}
 	return providerID, name, true, nil
 }
 
-// SetDefaultModel records the default model atomically.
+// ModelSelections reads the conversation's default provider and every provider's
+// explicit model selection in one snapshot.
+func (s *Store) ModelSelections() (string, map[string]string, error) {
+	rows, err := s.db.Query(`SELECT COALESCE((SELECT value FROM settings WHERE key=?), ''), id, selected_model FROM providers`, keyDefaultProvider)
+	if err != nil {
+		return "", nil, wrapDB(err)
+	}
+	defer rows.Close()
+	var active string
+	selections := make(map[string]string)
+	for rows.Next() {
+		var id, model string
+		if err := rows.Scan(&active, &id, &model); err != nil {
+			return "", nil, wrapDB(err)
+		}
+		if model != "" {
+			selections[id] = model
+		}
+	}
+	return active, selections, wrapDB(rows.Err())
+}
+
+// SetPreferredProvider saves the provider to use for new conversations.
+func (s *Store) SetPreferredProvider(providerID string) error {
+	return s.SetSetting(keyDefaultProvider, providerID)
+}
+
+// SetProviderModel selects and enables a model within its provider.
+func (s *Store) SetProviderModel(providerID, name string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		return setProviderModel(tx, providerID, name)
+	})
+}
+
+// SetDefaultModel initializes the preferred provider and its model atomically.
 func (s *Store) SetDefaultModel(providerID, name string) error {
 	return s.tx(func(tx *sql.Tx) error {
-		for _, kv := range [][2]string{{keyDefaultProvider, providerID}, {keyDefaultModel, name}} {
-			if _, err := tx.Exec(setSettingSQL, kv[0], kv[1]); err != nil {
-				return wrapDB(err)
-			}
+		if err := setProviderModel(tx, providerID, name); err != nil {
+			return err
 		}
-		return nil
+		_, err := tx.Exec(setSettingSQL, keyDefaultProvider, providerID)
+		return wrapDB(err)
 	})
+}
+
+// setProviderModel selects a model and enables it in the same transaction.
+func setProviderModel(tx *sql.Tx, providerID, name string) error {
+	if _, err := tx.Exec(`UPDATE providers SET selected_model=? WHERE id=?`, name, providerID); err != nil {
+		return wrapDB(err)
+	}
+	_, err := tx.Exec(`UPDATE models SET enabled=1 WHERE provider_id=? AND name=?`, providerID, name)
+	return wrapDB(err)
 }
 
 // ---- settings ----
@@ -601,6 +915,17 @@ type Conversation struct {
 	SessionLabel string
 	Created      time.Time
 	Updated      time.Time
+}
+
+// ConversationSession records one provider-side session created for a
+// conversation. ProviderID and ProviderKind locate the CLI that owns it;
+// SessionID is the provider's own identifier, used to update its title.
+type ConversationSession struct {
+	ConversationID int64
+	ProviderID     string
+	ProviderKind   string
+	SessionID      string
+	Created        time.Time
 }
 
 // StoredMessage is one persisted message. ToolJSON is opaque and stored
@@ -642,6 +967,19 @@ func (s *Store) CreateConversation(title, sessionLabel string) (Conversation, er
 	return Conversation{ID: id, Title: title, SessionLabel: sessionLabel, Created: toTime(now.UnixNano()), Updated: toTime(now.UnixNano())}, nil
 }
 
+// Conversation returns one saved conversation.
+func (s *Store) Conversation(id int64) (Conversation, error) {
+	var c Conversation
+	var created, updated int64
+	err := s.db.QueryRow(`SELECT id,title,session_label,created,updated FROM conversations WHERE id=?`, id).
+		Scan(&c.ID, &c.Title, &c.SessionLabel, &created, &updated)
+	if err != nil {
+		return Conversation{}, wrapDB(err)
+	}
+	c.Created, c.Updated = toTime(created), toTime(updated)
+	return c, nil
+}
+
 // RenameConversation changes a title without touching Updated.
 func (s *Store) RenameConversation(id int64, title string) error {
 	if err := checkTitle(title); err != nil {
@@ -655,6 +993,39 @@ func (s *Store) RenameConversation(id int64, title string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// AddConversationSession records a provider-side session for a conversation.
+// Repeating the same conversation and session is harmless.
+func (s *Store) AddConversationSession(conversationID int64, providerID, providerKind, sessionID string) error {
+	if strings.TrimSpace(providerKind) == "" || strings.TrimSpace(sessionID) == "" {
+		return ErrInvalid
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO conversation_sessions(conversation_id,provider_id,provider_kind,session_id,created) VALUES(?,?,?,?,?)`,
+		conversationID, providerID, providerKind, sessionID, time.Now().UnixNano())
+	return wrapDB(err)
+}
+
+// ConversationSessions lists the provider-side sessions recorded for a
+// conversation, oldest first.
+func (s *Store) ConversationSessions(conversationID int64) ([]ConversationSession, error) {
+	rows, err := s.db.Query(`SELECT conversation_id,provider_id,provider_kind,session_id,created
+		FROM conversation_sessions WHERE conversation_id=? ORDER BY created, session_id`, conversationID)
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+	var out []ConversationSession
+	for rows.Next() {
+		var session ConversationSession
+		var created int64
+		if err := rows.Scan(&session.ConversationID, &session.ProviderID, &session.ProviderKind, &session.SessionID, &created); err != nil {
+			return nil, wrapDB(err)
+		}
+		session.Created = toTime(created)
+		out = append(out, session)
+	}
+	return out, wrapDB(rows.Err())
 }
 
 // DeleteConversation removes a conversation and its messages.

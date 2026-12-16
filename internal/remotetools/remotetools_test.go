@@ -227,7 +227,7 @@ func TestParsingTheContainerListPutsRunningOnesFirst(t *testing.T) {
 
 func TestContainersExplainAMissingOrRefusedDocker(t *testing.T) {
 	missing := &fixedRunner{output: "sh: 1: docker: not found\n", err: errors.New("exit status 127")}
-	if _, err := Containers(context.Background(), missing); !errors.Is(err, ErrNoDocker) {
+	if _, err := Containers(context.Background(), missing); !errors.Is(err, ErrNoContainerRuntime) {
 		t.Fatalf("missing docker: %v", err)
 	}
 	refused := &fixedRunner{output: "permission denied while trying to connect to the Docker daemon socket\nsecond line\n", err: errors.New("exit status 1")}
@@ -317,6 +317,7 @@ type shellProbeRunner struct {
 	missing      map[string]bool
 	refused      bool
 	runtimeError string
+	localeOutput string
 }
 
 func (runner *shellProbeRunner) RunCommand(_ context.Context, command string, _ int) ([]byte, error) {
@@ -335,37 +336,208 @@ func (runner *shellProbeRunner) RunCommand(_ context.Context, command string, _ 
 			return []byte(fmt.Sprintf("OCI runtime exec failed: exec: %q: executable file not found", shell)), errors.New("exit status 126")
 		}
 	}
+	if runner.localeOutput != "" {
+		return []byte(runner.localeOutput), nil
+	}
 	return nil, nil
 }
 
-func TestContainerShellUsesAPresentShWithoutLoginFlags(t *testing.T) {
+func wantContainerExec(runtime Runtime, id, shell, locale string) string {
+	return containerShellExecCommand(runtime, id, shell, locale)
+}
+
+func TestContainerShellUsesAPresentBashWithoutLoginFlags(t *testing.T) {
 	runner := &shellProbeRunner{}
-	command, err := ShellCommand(context.Background(), runner, "0f1e2d3c4b5a")
+	command, err := ShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a")
 	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
-	if err != nil || command != "docker exec -it "+full+" sh" || len(runner.commands) != 2 ||
+	want := "docker exec -it " + full + " bash -c 'stty iutf8 2>/dev/null; exec bash'"
+	wantProbe := "docker exec " + full + " bash -c '" + containerLocaleProbeScript + "' 2>&1"
+	if err != nil || command != want || len(runner.commands) != 2 ||
 		runner.commands[0] != "docker inspect --format '{{.Id}}' 0f1e2d3c4b5a 2>&1" ||
-		runner.commands[1] != "docker exec "+full+" sh -c : 2>&1" {
+		runner.commands[1] != wantProbe {
 		t.Fatalf("command=%q probe=%q err=%v", command, runner.commands, err)
 	}
 }
 
 func TestContainerShellFallsBackOnlyBeforeTheInteractiveSessionStarts(t *testing.T) {
-	runner := &shellProbeRunner{missing: map[string]bool{"sh": true}}
-	command, err := ShellCommand(context.Background(), runner, "0f1e2d3c4b5a")
+	runner := &shellProbeRunner{missing: map[string]bool{"bash": true}}
+	command, err := ShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a")
 	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
-	if err != nil || command != "docker exec -it "+full+" bash" || len(runner.commands) != 3 {
+	if err != nil || command != wantContainerExec(RuntimeDocker, full, "sh", "") || len(runner.commands) != 3 {
 		t.Fatalf("command=%q probes=%q err=%v", command, runner.commands, err)
 	}
 	runner.missing = map[string]bool{"sh": true, "bash": true, "ash": true}
-	if command, err := ShellCommand(context.Background(), runner, "0f1e2d3c4b5a"); command != "" || !errors.Is(err, ErrNoShell) {
+	if command, err := ShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a"); command != "" || !errors.Is(err, ErrNoShell) {
 		t.Fatalf("shell-less container returned %q, %v", command, err)
+	}
+}
+
+func TestContainerShellWithExplicitChoice(t *testing.T) {
+	const id = "0f1e2d3c4b5a"
+	full := id + strings.Repeat("0", 52)
+	for _, shell := range []string{"bash", "sh", "ash", "zsh"} {
+		t.Run(shell, func(t *testing.T) {
+			runner := &shellProbeRunner{}
+			command, err := ShellCommandWith(context.Background(), runner, RuntimeDocker, full, shell)
+			if err != nil || command != wantContainerExec(RuntimeDocker, full, shell, "") || len(runner.commands) != 1 {
+				t.Fatalf("command=%q probes=%q err=%v", command, runner.commands, err)
+			}
+		})
+	}
+	runner := &shellProbeRunner{missing: map[string]bool{"zsh": true}}
+	if command, err := ShellCommandWith(context.Background(), runner, RuntimeDocker, full, "zsh"); command != "" || !errors.Is(err, ErrNoShell) {
+		t.Fatalf("missing explicit shell returned %q, %v", command, err)
+	}
+}
+
+func TestContainerShellPrefer(t *testing.T) {
+	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
+	for _, tc := range []struct {
+		name      string
+		preferred string
+		missing   map[string]bool
+		want      string
+	}{
+		{"prefer_bash_present", "bash", nil, "bash"},
+		{"prefer_bash_missing_falls_back_to_sh", "bash", map[string]bool{"bash": true}, "sh"},
+		{"prefer_zsh_present", "zsh", nil, "zsh"},
+		{"prefer_zsh_missing_falls_back_to_bash", "zsh", map[string]bool{"zsh": true}, "bash"},
+		{"prefer_ash_present", "ash", nil, "ash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &shellProbeRunner{missing: tc.missing}
+			got, err := ShellCommandPrefer(context.Background(), runner, RuntimeDocker, full, tc.preferred)
+			if err != nil || got != wantContainerExec(RuntimeDocker, full, tc.want, "") {
+				t.Fatalf("ShellCommandPrefer(%q) = %q, %v; want %q", tc.preferred, got, err, wantContainerExec(RuntimeDocker, full, tc.want, ""))
+			}
+		})
+	}
+}
+
+func TestContainerCustomShellCommand(t *testing.T) {
+	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"/bin/sh", "docker exec -it " + full + " /bin/sh"},
+		{"bash -l", "docker exec -it " + full + " bash -l"},
+		{`sh -c "cd /app && exec sh"`, "docker exec -it " + full + " sh -c 'cd /app && exec sh'"},
+		{`python3 -c 'print("hi")'`, "docker exec -it " + full + ` python3 -c 'print("hi")'`},
+		{"bash; whoami", "docker exec -it " + full + " 'bash;' whoami"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			runner := &shellProbeRunner{}
+			got, err := CustomShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a", tc.input)
+			if err != nil || got != tc.want {
+				t.Fatalf("CustomShellCommand(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
+			}
+			if len(runner.commands) != 1 || runner.commands[0] != "docker inspect --format '{{.Id}}' 0f1e2d3c4b5a 2>&1" {
+				t.Fatalf("expected only inspect command, got %q", runner.commands)
+			}
+		})
+	}
+	for _, bad := range []string{"", "   ", "sh -c 'unterminated", `sh -c "unterminated`, "sh\nid", "sh\\"} {
+		if _, ok := ParseCustomShellCommand(bad); ok {
+			t.Fatalf("ParseCustomShellCommand(%q) unexpectedly accepted", bad)
+		}
+	}
+}
+
+func TestContainerShellLocaleDetectionAndValidation(t *testing.T) {
+	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
+	for _, tc := range []struct {
+		name         string
+		shell        string
+		localeOutput string
+		want         string
+	}{
+		{
+			name:         "preserve_existing_utf8_locale",
+			shell:        "bash",
+			localeOutput: "",
+			want:         "docker exec -it " + full + " bash -c 'stty iutf8 2>/dev/null; exec bash'",
+		},
+		{
+			name:         "inject_probed_C_UTF8_and_override_LC_ALL_and_LC_CTYPE",
+			shell:        "bash",
+			localeOutput: "C.UTF-8\n",
+			want:         "docker exec -it -e LANG=C.UTF-8 -e LC_CTYPE=C.UTF-8 -e LC_ALL= " + full + " bash -c 'stty iutf8 2>/dev/null; exec bash'",
+		},
+		{
+			name:         "inject_centos_en_US_utf8",
+			shell:        "sh",
+			localeOutput: "en_US.utf8\n",
+			want:         "docker exec -it -e LANG=en_US.utf8 -e LC_CTYPE=en_US.utf8 -e LC_ALL= " + full + " sh -c 'stty iutf8 2>/dev/null; exec sh'",
+		},
+		{
+			name:         "ignore_warning_line_and_extract_locale",
+			shell:        "bash",
+			localeOutput: "warning: something\nC.utf8\n",
+			want:         "docker exec -it -e LANG=C.utf8 -e LC_CTYPE=C.utf8 -e LC_ALL= " + full + " bash -c 'stty iutf8 2>/dev/null; exec bash'",
+		},
+		{
+			name:         "reject_command_injection_output",
+			shell:        "sh",
+			localeOutput: "C.UTF-8;id\n",
+			want:         "docker exec -it " + full + " sh -c 'stty iutf8 2>/dev/null; exec sh'",
+		},
+		{
+			name:         "reject_non_utf8_locale_output",
+			shell:        "sh",
+			localeOutput: "POSIX\n",
+			want:         "docker exec -it " + full + " sh -c 'stty iutf8 2>/dev/null; exec sh'",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &shellProbeRunner{localeOutput: tc.localeOutput}
+			got, err := ShellCommandWith(context.Background(), runner, RuntimeDocker, full, tc.shell)
+			if err != nil || got != tc.want {
+				t.Fatalf("ShellCommandWith(%q, output=%q) = %q, %v; want %q", tc.shell, tc.localeOutput, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestContainerShellFallsBackFromMissingBashWithCrun(t *testing.T) {
+	ctx := context.Background()
+	id := strings.Repeat("a", 64)
+	source := &scriptedRunner{results: []scriptedResult{
+		{output: "podman\n"},
+		{output: "Error: crun: executable file `bash` not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found", err: errors.New("exit status 127")},
+		{},
+	}}
+	runner, runtime, err := ResolveEngine(ctx, ForSystem(source, "linux"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := ShellCommand(ctx, runner, runtime, id)
+	if err != nil || command != wantContainerExec(RuntimePodman, id, "sh", "") {
+		t.Fatalf("command=%q err=%v", command, err)
+	}
+	if len(source.commands) != 3 || source.commands[1] != posixShellCommand("podman exec "+id+" bash -c '"+containerLocaleProbeScript+"' 2>&1") ||
+		source.commands[2] != posixShellCommand("podman exec "+id+" sh -c '"+containerLocaleProbeScript+"' 2>&1") {
+		t.Fatalf("probes after discovery: %q", source.commands[1:])
+	}
+}
+
+func TestContainerShellPreservesOtherCrunErrors(t *testing.T) {
+	for _, message := range []string{
+		"crun: executable file `catatonit` not found in $PATH: No such file or directory",
+		"crun: executable file `bash` not found in $PATH: Permission denied",
+	} {
+		runner := &scriptedRunner{results: []scriptedResult{{output: message, err: errors.New("exit status 126")}}}
+		command, err := ShellCommandWith(context.Background(), runner, RuntimePodman, strings.Repeat("a", 64), "bash")
+		if command != "" || err == nil || !strings.Contains(err.Error(), message) || len(runner.commands) != 1 {
+			t.Fatalf("for %q: command=%q probes=%q err=%v", message, command, runner.commands, err)
+		}
 	}
 }
 
 func TestContainerShellRefusesBadIDsAndDaemonErrors(t *testing.T) {
 	runner := &shellProbeRunner{}
 	for _, id := range []string{"web", "a;exit", "-f", "ABCDEF123456"} {
-		if command, err := ShellCommand(context.Background(), runner, id); command != "" || err == nil {
+		if command, err := ShellCommand(context.Background(), runner, RuntimeDocker, id); command != "" || err == nil {
 			t.Fatalf("invalid ID %q: command=%q err=%v", id, command, err)
 		}
 	}
@@ -373,14 +545,14 @@ func TestContainerShellRefusesBadIDsAndDaemonErrors(t *testing.T) {
 		t.Fatalf("invalid IDs reached the host: %q", runner.commands)
 	}
 	runner.refused = true
-	if command, err := ShellCommand(context.Background(), runner, "0f1e2d3c4b5a"); command != "" || err == nil || errors.Is(err, ErrNoShell) || len(runner.commands) != 2 {
+	if command, err := ShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a"); command != "" || err == nil || errors.Is(err, ErrNoShell) || len(runner.commands) != 2 {
 		t.Fatalf("daemon error became no-shell: command=%q err=%v probes=%q", command, err, runner.commands)
 	}
 }
 
 func TestContainerShellDoesNotMisreportADeletedWorkingDirectoryAsNoShell(t *testing.T) {
 	runner := &shellProbeRunner{runtimeError: "OCI runtime exec failed: chdir to cwd /app: no such file or directory"}
-	command, err := ShellCommand(context.Background(), runner, "0f1e2d3c4b5a")
+	command, err := ShellCommand(context.Background(), runner, RuntimeDocker, "0f1e2d3c4b5a")
 	if command != "" || err == nil || errors.Is(err, ErrNoShell) || len(runner.commands) != 2 || !strings.Contains(err.Error(), "chdir to cwd") {
 		t.Fatalf("runtime failure hidden as shell absence: command=%q err=%v probes=%q", command, err, runner.commands)
 	}
@@ -392,7 +564,7 @@ func TestContainerActionsOnlyTakeValidNames(t *testing.T) {
 		if err := Do(context.Background(), runner, Stop, id); err == nil {
 			t.Fatalf("%q was accepted", id)
 		}
-		if _, ok := LogsCommand(id); ok {
+		if _, ok := LogsCommand(RuntimeDocker, id); ok {
 			t.Fatalf("logs for %q", id)
 		}
 	}
@@ -404,7 +576,7 @@ func TestContainerActionsOnlyTakeValidNames(t *testing.T) {
 			t.Fatalf("%q, %v", runner.asked, err)
 		}
 	}
-	if command, ok := LogsCommand("web-1"); !ok || command != "docker logs -f --tail 200 web-1" {
+	if command, ok := LogsCommand(RuntimeDocker, "web-1"); !ok || command != "docker logs -f --tail 200 web-1" {
 		t.Fatalf("logs: %q", command)
 	}
 }
@@ -425,7 +597,9 @@ func TestDockerObjectListingsBecomeRowsKeyedByWhatRemovesThem(t *testing.T) {
 		t.Errorf("volume: %+v, %v", volumes, err)
 	}
 	networks, err := ParseResources(Networks, []byte("4cb549b7e5e0|app_default|bridge|local\n"), 4)
-	if err != nil || networks[0].Key != "4cb549b7e5e0" || networks[0].Cells[0] != "app_default" {
+	if err != nil || networks[0].Key != "4cb549b7e5e0" || networks[0].Cells[0] != "app_default" ||
+		len(networks[0].Cells) != 5 || networks[0].Cells[networkSubnetCell] != "" ||
+		networks[0].Cells[2] != "4cb549b7e5e0" || networks[0].Cells[3] != "bridge" || networks[0].Cells[4] != "local" {
 		t.Errorf("network: %+v, %v", networks, err)
 	}
 	if _, err := ParseResources(Volumes, []byte("only|two\n"), 3); !errors.Is(err, ErrMalformed) {
@@ -443,32 +617,104 @@ func TestLegacyResourceOptionalFieldsFallBackWithoutChangingKeys(t *testing.T) {
 		legacy  string
 		key     string
 		name    string
+		subnet  string
 	}{
-		{Images, ".CreatedSince", "d4c45f66efc5|debian:bookworm-slim|74.9MB\n", "debian:bookworm-slim", "debian:bookworm-slim"},
-		{Volumes, ".Scope", "pgdata|local\r\n", "pgdata", "pgdata"},
-		{Networks, ".Scope", "4cb549b7e5e0|app_default|bridge\n", "4cb549b7e5e0", "app_default"},
+		{Images, ".Containers", "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago\n", "debian:bookworm-slim", "debian:bookworm-slim", ""},
+		{Volumes, ".Scope", "pgdata|local\r\n", "pgdata", "pgdata", ""},
+		{Networks, ".Scope", "4cb549b7e5e0|app_default|bridge\n", "4cb549b7e5e0", "app_default", "172.18.0.0/16"},
 	}
 	for _, test := range tests {
 		t.Run(test.missing+test.name, func(t *testing.T) {
-			runner := &scriptedRunner{results: []scriptedResult{
+			results := []scriptedResult{
 				{output: "Template parsing error: executing at <" + test.missing + ">: can't evaluate field " + strings.TrimPrefix(test.missing, ".") + " in type *formatter.context\n", err: errors.New("exit status 1")},
 				{output: test.legacy},
-			}}
+			}
+			if test.kind == Networks {
+				results = append(results, scriptedResult{output: `[{"Name":"app_default","Id":"4cb549b7e5e0` +
+					strings.Repeat("0", 52) + `","IPAM":{"Config":[{"Subnet":"172.18.0.0/16"}]}}]`})
+			}
+			if test.kind == Images || test.kind == Volumes {
+				results = append(results, scriptedResult{output: ""})
+			}
+			runner := &scriptedRunner{results: results}
 			rows, err := Resources(context.Background(), runner, test.kind)
-			if err != nil || len(rows) != 1 || len(runner.commands) != 2 || rows[0].Key != test.key || rows[0].Cells[0] != test.name ||
+			if err != nil || len(rows) != 1 || len(runner.commands) != len(results) || rows[0].Key != test.key || rows[0].Cells[0] != test.name ||
 				len(rows[0].Cells) < 3 || rows[0].Cells[len(rows[0].Cells)-1] != "" || strings.Contains(runner.commands[1], test.missing) {
 				t.Fatalf("rows=%+v commands=%q err=%v", rows, runner.commands, err)
 			}
 			if test.kind == Volumes && rows[0].Cells[1] != "local" {
 				t.Fatalf("Windows CRLF leaked into driver field: %+v", rows[0])
 			}
+			if test.kind == Networks && rows[0].Cells[networkSubnetCell] != test.subnet {
+				t.Fatalf("subnet = %q, want %q", rows[0].Cells[networkSubnetCell], test.subnet)
+			}
 		})
 	}
 }
 
+func TestNetworkRowsCarryEverySubnetTheirEngineReports(t *testing.T) {
+	subnets := map[string]string{
+		"bridge": "172.17.0.0/16",
+		"dual":   "10.20.0.0/16, fd00:20::/64",
+		"host":   "",
+	}
+	listing := "aaaaaaaaaaaa|bridge|bridge|local\nbbbbbbbbbbbb|dual|bridge|local\ncccccccccccc|host|host|local\n"
+	// Docker reports the ranges under IPAM.Config and spells the fields with a
+	// capital.
+	docker := `[{"Name":"bridge","Id":"` + strings.Repeat("a", 64) + `","IPAM":{"Config":[{"Subnet":"172.17.0.0/16","Gateway":"172.17.0.1"}]}},` +
+		`{"Name":"dual","Id":"` + strings.Repeat("b", 64) + `","IPAM":{"Config":[{"Subnet":"10.20.0.0/16"},{"Subnet":"fd00:20::/64"}]}},` +
+		`{"Name":"host","Id":"` + strings.Repeat("c", 64) + `","IPAM":{"Config":null}}]`
+	runner := &scriptedRunner{results: []scriptedResult{{output: listing}, {output: docker}}}
+	rows, err := Resources(context.Background(), runner, Networks)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("%d networks, %v", len(rows), err)
+	}
+	if runner.commands[1] != "docker network inspect aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc" {
+		t.Fatalf("subnets are read with %q", runner.commands[1])
+	}
+	for index, name := range []string{"bridge", "dual", "host"} {
+		if rows[index].Cells[0] != name || rows[index].Cells[networkSubnetCell] != subnets[name] {
+			t.Fatalf("row %d = %+v, want subnet %q", index, rows[index], subnets[name])
+		}
+		if rows[index].Cells[2] != rows[index].Key {
+			t.Fatalf("row %d lost the ID it removes by: %+v", index, rows[index])
+		}
+	}
+
+	// Podman reports the same information in lowercase fields of its own.
+	podman := `[{"name":"podman","id":"` + strings.Repeat("d", 64) + `","driver":"bridge","subnets":[{"subnet":"10.88.0.0/16","gateway":"10.88.0.1"}]}]`
+	runner = &scriptedRunner{results: []scriptedResult{
+		{output: "dddddddddddd|podman|bridge|local\n"},
+		{output: podman},
+	}}
+	rows, err = Resources(context.Background(), runner, Networks)
+	if err != nil || len(rows) != 1 || rows[0].Cells[networkSubnetCell] != "10.88.0.0/16" {
+		t.Fatalf("Podman subnets = %+v, %v", rows, err)
+	}
+
+	// A refused or unreadable inspect keeps every row and leaves only the
+	// subnet blank, rather than taking the whole tab down.
+	runner = &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: "Error response from daemon: network bbbbbbbbbbbb not found", err: errors.New("exit status 1")},
+	}}
+	rows, err = Resources(context.Background(), runner, Networks)
+	if err != nil || len(rows) != 3 || rows[0].Key != "aaaaaaaaaaaa" || rows[0].Cells[networkSubnetCell] != "" {
+		t.Fatalf("failed inspect = %+v, %v", rows, err)
+	}
+
+	// Networks are listed without another command when there are none.
+	runner = &scriptedRunner{results: []scriptedResult{{output: ""}}}
+	if rows, err := Resources(context.Background(), runner, Networks); err != nil || len(rows) != 0 || len(runner.commands) != 1 {
+		t.Fatalf("empty listing = %+v, commands %q, %v", rows, runner.commands, err)
+	}
+}
+
 func TestLegacyResourceRetriesOnlyTemplateFieldFailures(t *testing.T) {
-	runner := &scriptedRunner{results: []scriptedResult{{output: "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago\n"}}}
-	if rows, err := Resources(context.Background(), runner, Images); err != nil || len(rows) != 1 || len(runner.commands) != 1 {
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago|1\n"},
+	}}
+	if rows, err := Resources(context.Background(), runner, Images); err != nil || len(rows) != 1 || !rows[0].InUse || len(runner.commands) != 1 {
 		t.Fatalf("modern resources=%+v commands=%q err=%v", rows, runner.commands, err)
 	}
 	runner = &scriptedRunner{results: []scriptedResult{{output: "permission denied while connecting to the daemon", err: errors.New("exit status 1")}}}
@@ -476,18 +722,19 @@ func TestLegacyResourceRetriesOnlyTemplateFieldFailures(t *testing.T) {
 		t.Fatalf("daemon error=%v commands=%q", err, runner.commands)
 	}
 	runner = &scriptedRunner{results: []scriptedResult{
+		{output: "at <.Containers>: can't evaluate field Containers", err: errors.New("exit status 1")},
 		{output: "at <.CreatedSince>: can't evaluate field CreatedSince", err: errors.New("exit status 1")},
 		{output: "legacy format also failed", err: errors.New("exit status 1")},
 	}}
-	if _, err := Resources(context.Background(), runner, Images); err == nil || len(runner.commands) != 2 {
+	if _, err := Resources(context.Background(), runner, Images); err == nil || len(runner.commands) != 3 {
 		t.Fatalf("failed fallback=%v commands=%q", err, runner.commands)
 	}
 	runner = &scriptedRunner{results: []scriptedResult{{output: "Error response from daemon: No such file or directory", err: errors.New("exit status 1")}}}
-	if _, err := Resources(context.Background(), runner, Images); errors.Is(err, ErrNoDocker) {
+	if _, err := Resources(context.Background(), runner, Images); errors.Is(err, ErrNoContainerRuntime) {
 		t.Fatalf("daemon error misdiagnosed as a missing Docker executable: %v", err)
 	}
 	runner = &scriptedRunner{results: []scriptedResult{{output: "sh: 1: docker: not found", err: errors.New("exit status 127")}}}
-	if _, err := Resources(context.Background(), runner, Images); !errors.Is(err, ErrNoDocker) {
+	if _, err := Resources(context.Background(), runner, Images); !errors.Is(err, ErrNoContainerRuntime) {
 		t.Fatalf("missing Docker executable was not identified: %v", err)
 	}
 }
@@ -604,12 +851,332 @@ func TestCreatingAVolumeOrNetworkRunsOneFixedCommandAndRefusesUnsafeNames(t *tes
 }
 
 func TestPullCommandIsOnlyBuiltForAnImageReference(t *testing.T) {
-	if command, ok := PullCommand("ghcr.io/org/app:1.2@sha256:abc"); !ok || command != "docker pull ghcr.io/org/app:1.2@sha256:abc" {
+	if command, ok := PullCommand(RuntimeDocker, "ghcr.io/org/app:1.2@sha256:abc"); !ok || command != "docker pull ghcr.io/org/app:1.2@sha256:abc" {
 		t.Errorf("got %q, %v", command, ok)
 	}
 	for _, reference := range []string{"nginx; reboot", "a b", "--all-tags", "", "$(id)"} {
-		if command, ok := PullCommand(reference); ok {
+		if command, ok := PullCommand(RuntimeDocker, reference); ok {
 			t.Errorf("%q became %q", reference, command)
 		}
+	}
+}
+
+func TestSaveCommandQuotesThePathAndRefusesWhatEndsTheLine(t *testing.T) {
+	for path, want := range map[string]string{
+		"nginx.tar":         "docker save -o nginx.tar nginx:1",
+		"~/my images/a.tar": "docker save -o ~/'my images/a.tar' nginx:1",
+		"/tmp/a'b.tar":      `docker save -o '/tmp/a'\''b.tar' nginx:1`,
+	} {
+		if command, ok := SaveCommand(RuntimeDocker, "nginx:1", path); !ok || command != want {
+			t.Errorf("SaveCommand(%q) = %q, %v; want %q", path, command, ok, want)
+		}
+	}
+	for _, path := range []string{"", "~", "dir/", "-x.tar", "a\rrm -rf x", "a\nb"} {
+		if command, ok := SaveCommand(RuntimeDocker, "nginx:1", path); ok {
+			t.Errorf("SaveCommand(%q) = %q, want refusal", path, command)
+		}
+	}
+	if _, ok := SaveCommand(RuntimeDocker, "nginx;1", "a.tar"); ok {
+		t.Error("an invalid reference must be refused")
+	}
+}
+
+func TestContainerPermissionDeniedIsRecognizedFromTheEnginesWording(t *testing.T) {
+	for _, output := range []string{
+		"permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\n",
+		"Got permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get ...\n",
+		"Error: permission denied: unix:///run/user/1000/podman/podman.sock\n",
+	} {
+		_, err := Containers(context.Background(), &fixedRunner{output: output, err: errors.New("exit status 1")})
+		if !errors.Is(err, ErrContainerPermission) || errors.Is(err, ErrNoContainerRuntime) {
+			t.Errorf("%q: %v", output, err)
+		}
+	}
+	other := &Failure{Message: "permission denied: /etc/shadow", Err: errors.New("exit status 1")}
+	if errors.Is(other, ErrContainerPermission) {
+		t.Fatal("an unrelated permission error offered privilege")
+	}
+}
+
+func TestImageInUseFromContainersField(t *testing.T) {
+	// Docker 29+: .Containers is present, zero extra commands needed.
+	listing := "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago|1\n" +
+		"aaaaaaaaaaaa|nginx:1.27|47MB|1 week ago|0\n" +
+		"cccccccccccc|<none>:<none>|412MB|9 days ago|2\n"
+	runner := &scriptedRunner{results: []scriptedResult{{output: listing}}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 3 {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	if !images[0].InUse || images[1].InUse || !images[2].InUse {
+		t.Fatalf("InUse = %v %v %v, want true false true", images[0].InUse, images[1].InUse, images[2].InUse)
+	}
+	if len(runner.commands) != 1 {
+		t.Fatalf("expected 1 command (no extra docker ps), got %d: %q", len(runner.commands), runner.commands)
+	}
+}
+
+func TestImageInUseFallbackToReferences(t *testing.T) {
+	// Older Docker: .Containers missing, falls back to 4-field + docker ps.
+	listing := "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago\n" +
+		"aaaaaaaaaaaa|nginx:1.27|47MB|1 week ago\n" +
+		"aaaaaaaaaaaa|nginx:latest|47MB|1 week ago\n" +
+		"cccccccccccc|<none>:<none>|412MB|9 days ago\n"
+	templateErr := "template: :1:5: executing \"\" at <.Containers>: can't evaluate field Containers in type *formatter.imageContext\n"
+	references := "debian:bookworm-slim\nnginx\ncccccccccccc\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: templateErr, err: errors.New("exit status 1")},
+		{output: listing},
+		{output: references},
+	}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 4 {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	// nginx without tag matches :latest; both tags of same ID are in use;
+	// untagged image matched by ID reference.
+	want := []bool{true, true, true, true}
+	for i, img := range images {
+		if img.InUse != want[i] {
+			t.Fatalf("image %d InUse = %v, want %v", i, img.InUse, want[i])
+		}
+	}
+	if len(runner.commands) != 3 {
+		t.Fatalf("expected 3 commands, got %d", len(runner.commands))
+	}
+	if !strings.Contains(runner.commands[2], "docker ps -a") || !strings.Contains(runner.commands[2], "{{.Image}}") {
+		t.Fatalf("reference command = %q", runner.commands[2])
+	}
+}
+
+func TestImageInUseOldestDockerFallback(t *testing.T) {
+	// Very old Docker: both .Containers and .CreatedSince missing.
+	listing := "d4c45f66efc5|debian:bookworm-slim|74.9MB\n"
+	errContainers := "at <.Containers>: can't evaluate field Containers\n"
+	errCreated := "at <.CreatedSince>: can't evaluate field CreatedSince\n"
+	references := "debian:bookworm-slim\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: errContainers, err: errors.New("exit status 1")},
+		{output: errCreated, err: errors.New("exit status 1")},
+		{output: listing},
+		{output: references},
+	}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 1 || !images[0].InUse {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	if len(runner.commands) != 4 {
+		t.Fatalf("expected 4 commands, got %d", len(runner.commands))
+	}
+}
+
+func TestImageInUseDockerPsFailureIsBestEffort(t *testing.T) {
+	listing := "aaaaaaaaaaaa|nginx:latest|47MB|1 week ago\n"
+	templateErr := "at <.Containers>: can't evaluate field Containers\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: templateErr, err: errors.New("exit status 1")},
+		{output: listing},
+		{output: "denied", err: errors.New("exit status 1")},
+	}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 1 {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	// docker ps failed: InUse stays false, listing still works.
+	if images[0].InUse {
+		t.Fatal("InUse should be false when docker ps fails")
+	}
+}
+
+func TestImageInUseNotReadWithoutImages(t *testing.T) {
+	runner := &scriptedRunner{results: []scriptedResult{{output: ""}}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 0 || len(runner.commands) != 1 {
+		t.Fatalf("images = %+v, commands = %q, %v", images, runner.commands, err)
+	}
+}
+
+func TestImageInUseDaemonErrorNotRetried(t *testing.T) {
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: "permission denied while connecting to the daemon", err: errors.New("exit status 1")},
+	}}
+	_, err := Resources(context.Background(), runner, Images)
+	if err == nil || len(runner.commands) != 1 {
+		t.Fatalf("daemon error should not retry: err=%v commands=%d", err, len(runner.commands))
+	}
+}
+
+func TestImageInUseUnparseableContainersFallsBackToReferences(t *testing.T) {
+	listing := "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago|N/A\n" +
+		"aaaaaaaaaaaa|nginx:latest|47MB|1 week ago|0\n" +
+		"bbbbbbbbbbbb|ghcr.io/org/app:v1|120MB|1 week ago|0\n" +
+		"eeeeeeeeeeee|app:latest|80MB|2 days ago|0\n" +
+		"dddddddddddd|app:v1|80MB|2 days ago|0\n" +
+		"cccccccccccc|<none>:<none>|412MB|9 days ago|0\n"
+	references := "c1|sha256:d4c45f66efc50000000000000000000000000000000000000000000000000000\n" +
+		"c2|docker.io/library/nginx\n" +
+		"c3|ghcr.io/org/app:v1@sha256:1111111111111111111111111111111111111111111111111111111111111111\n" +
+		"c4|app@sha256:2222222222222222222222222222222222222222222222222222222222222222\n"
+	inspectOut := "sha256:dddddddddddd0000000000000000000000000000000000000000000000000000\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: references},
+		{output: inspectOut},
+	}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 6 {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	want := []bool{true, true, true, false, true, false}
+	for i, img := range images {
+		if img.InUse != want[i] {
+			t.Fatalf("image %d (%s) InUse = %v, want %v", i, img.Key, img.InUse, want[i])
+		}
+	}
+	if len(runner.commands) != 3 {
+		t.Fatalf("expected 3 commands, got %d: %q", len(runner.commands), runner.commands)
+	}
+}
+
+func TestImageInUsePreservesKnownCountsWhenDockerPsFails(t *testing.T) {
+	listing := "d4c45f66efc5|debian:bookworm-slim|74.9MB|2 weeks ago|1\n" +
+		"aaaaaaaaaaaa|nginx:latest|47MB|1 week ago|N/A\n" +
+		"bbbbbbbbbbbb|alpine:3.19|8MB|1 week ago|2\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: "denied", err: errors.New("exit status 1")},
+	}}
+	images, err := Resources(context.Background(), runner, Images)
+	if err != nil || len(images) != 3 {
+		t.Fatalf("images = %+v, %v", images, err)
+	}
+	if !images[0].InUse || images[1].InUse || !images[2].InUse {
+		t.Fatalf("InUse = %v %v %v, want true false true", images[0].InUse, images[1].InUse, images[2].InUse)
+	}
+}
+
+func TestVolumeUsedByContainersFromInspect(t *testing.T) {
+	listing := "pgdata|local|local\n" +
+		"shared_cache|local|local\n" +
+		"unused_vol|local|local\n"
+	ids := "c11111111111\nc22222222222\nc33333333333\n"
+	// Typed inspect records only emit Type == "volume" mounts, so bind sources
+	// (even with commas like /srv/cache,pgdata) never appear here.
+	inspectOut := "motty-vol:/api|shared_cache,shared_cache,\n" +
+		"motty-vol:/worker|shared_cache,\n" +
+		"motty-vol:/db|pgdata,\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: ids},
+		{output: inspectOut},
+	}}
+	volumes, err := Resources(context.Background(), runner, Volumes)
+	if err != nil || len(volumes) != 3 {
+		t.Fatalf("volumes = %+v, %v", volumes, err)
+	}
+	if len(runner.commands) != 3 {
+		t.Fatalf("expected 3 O(1) commands, got %d: %q", len(runner.commands), runner.commands)
+	}
+	if !strings.Contains(runner.commands[2], `eq .Type "volume"`) {
+		t.Fatalf("volume inspect command = %q", runner.commands[2])
+	}
+	if !volumes[0].InUse || len(volumes[0].Cells) != 4 || volumes[0].Cells[3] != "db" {
+		t.Fatalf("pgdata = %+v", volumes[0])
+	}
+	// shared_cache used by api and worker, deduplicated and sorted.
+	if !volumes[1].InUse || len(volumes[1].Cells) != 4 || volumes[1].Cells[3] != "api, worker" {
+		t.Fatalf("shared_cache = %+v", volumes[1])
+	}
+	// unused_vol remains unused with 3 cells.
+	if volumes[2].InUse || volumes[2].VolumeUsageError != nil || len(volumes[2].Cells) != 3 {
+		t.Fatalf("unused_vol = %+v", volumes[2])
+	}
+}
+
+func TestVolumeUsedByPartialInspectFailurePreservesSurvivors(t *testing.T) {
+	listing := "pgdata|local|local\n" +
+		"cache|local|local\n" +
+		"unverified|local|local\n"
+	ids := "c11111111111\nc99999999999\nc22222222222\n"
+	batchErr := "motty-vol:/web|pgdata,\nError: No such object: c99999999999\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: ids},
+		{output: batchErr, err: errors.New("exit status 1")},
+		{err: context.DeadlineExceeded},
+		{output: "Error: No such object: c99999999999\n", err: errors.New("exit status 1")},
+		{output: "motty-vol:/worker|cache,\n"},
+	}}
+	volumes, err := Resources(context.Background(), runner, Volumes)
+	if err != nil || len(volumes) != 3 {
+		t.Fatalf("volumes = %+v, %v", volumes, err)
+	}
+	if !volumes[0].InUse || volumes[0].Cells[3] != "web" || volumes[0].VolumeUsageError == nil {
+		t.Fatalf("pgdata = %+v", volumes[0])
+	}
+	if !volumes[1].InUse || volumes[1].Cells[3] != "worker" || volumes[1].VolumeUsageError == nil {
+		t.Fatalf("cache = %+v", volumes[1])
+	}
+	if volumes[2].InUse || volumes[2].VolumeUsageError == nil {
+		t.Fatalf("unverified = %+v", volumes[2])
+	}
+}
+
+func TestVolumeUsedByPartialInspectFailureSurfacesErrorWhenAllVolumesInUse(t *testing.T) {
+	listing := "pgdata|local|local\n"
+	ids := "c11111111111\nc99999999999\n"
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: listing},
+		{output: ids},
+		{output: "motty-vol:/web|pgdata,\nError: No such object: c99999999999\n", err: errors.New("exit status 1")},
+		{output: "motty-vol:/web|pgdata,\n"},
+		{output: "Error: No such object: c99999999999\n", err: errors.New("exit status 1")},
+	}}
+	volumes, err := Resources(context.Background(), runner, Volumes)
+	if err != nil || len(volumes) != 1 {
+		t.Fatalf("volumes = %+v, %v", volumes, err)
+	}
+	if !volumes[0].InUse || volumes[0].Cells[3] != "web" || volumes[0].VolumeUsageError == nil {
+		t.Fatalf("pgdata = %+v, want InUse=true, Cells[3]=web, and non-nil VolumeUsageError", volumes[0])
+	}
+}
+
+func TestVolumeUsedByBestEffortAndEmpty(t *testing.T) {
+	// Best effort: listing still succeeds when docker ps fails.
+	runner := &scriptedRunner{results: []scriptedResult{
+		{output: "pgdata|local|local\n"},
+		{output: "permission denied while trying to connect to the Docker daemon socket", err: errors.New("exit status 1")},
+	}}
+	volumes, err := Resources(context.Background(), runner, Volumes)
+	if err != nil || len(volumes) != 1 || volumes[0].InUse || !errors.Is(volumes[0].VolumeUsageError, ErrContainerPermission) {
+		t.Fatalf("volumes = %+v, %v", volumes, err)
+	}
+
+	// Empty volume list does not query docker ps.
+	runner = &scriptedRunner{results: []scriptedResult{{output: ""}}}
+	volumes, err = Resources(context.Background(), runner, Volumes)
+	if err != nil || len(volumes) != 0 || len(runner.commands) != 1 {
+		t.Fatalf("empty volumes = %+v, commands = %q, %v", volumes, runner.commands, err)
+	}
+}
+
+func TestVolumeUsageDistinguishesEmptyAndFailedLookup(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		results []scriptedResult
+		wantErr error
+	}{
+		{name: "no containers", results: []scriptedResult{{}}},
+		{name: "inspect timed out", results: []scriptedResult{{output: "c11111111111\n"}, {err: context.DeadlineExceeded}}, wantErr: context.DeadlineExceeded},
+		{name: "missing inspect row", results: []scriptedResult{{output: "c11111111111\n"}, {}}, wantErr: ErrMalformed},
+		{name: "truncated inspect row", results: []scriptedResult{{output: "c11111111111\n"}, {output: "motty-vol:/web|pgdat"}}, wantErr: ErrMalformed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &scriptedRunner{results: append([]scriptedResult{{output: "pgdata|local|local\n"}}, test.results...)}
+			volumes, err := Resources(context.Background(), runner, Volumes)
+			if err != nil || len(volumes) != 1 || volumes[0].InUse || !errors.Is(volumes[0].VolumeUsageError, test.wantErr) {
+				t.Fatalf("volumes = %+v, error = %v, want usage error %v", volumes, err, test.wantErr)
+			}
+		})
 	}
 }

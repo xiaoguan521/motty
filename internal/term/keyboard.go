@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 )
 
 // The kitty keyboard protocol's progressive enhancement flags. Every one of
@@ -19,12 +19,59 @@ const kittyMaxStack = 32
 // screen: the value the program would get from CSI ? u.
 func (t *Terminal) KeyboardFlags() uint32 { return t.scr.kittyFlags }
 
-// resetKeyboard drops both screens' kitty keyboard modes and stacks.
-func (t *Terminal) resetKeyboard() {
+// ModifyOtherKeys returns xterm's terminal-wide modifyOtherKeys level (0, 1 or
+// 2): the value the program would get from CSI ? 4 m.
+func (t *Terminal) ModifyOtherKeys() uint8 { return t.modifyOtherKeys }
+
+// ResetKeyboard drops the terminal's negotiated keyboard protocol modes and
+// stacks. A terminal keeps them across a reconnect, so a new shell must start
+// from the defaults instead of inheriting a program's negotiation.
+func (t *Terminal) ResetKeyboard() {
 	for _, screen := range []*screen{&t.main, &t.alt} {
 		screen.kittyFlags = 0
 		screen.kittyStack = screen.kittyStack[:0]
 	}
+	t.modifyOtherKeys = 0
+}
+
+// setModifyOtherKeys applies xterm's XTMODKEYS (CSI > Pp ; Pv m). Only
+// resource 4 (modifyOtherKeys) is tracked; omitting parameters resets it to 0.
+func (t *Terminal) setModifyOtherKeys() {
+	if t.np == 0 {
+		t.modifyOtherKeys = 0
+		return
+	}
+	if t.arg(0, -1) != 4 {
+		return
+	}
+	if t.np < 2 {
+		t.modifyOtherKeys = 0
+		return
+	}
+	level := t.arg(1, 0)
+	if level < 0 || level > 2 {
+		return
+	}
+	t.modifyOtherKeys = uint8(level)
+}
+
+// disableModifyOtherKeys applies xterm's "Disable key modifier options"
+// (CSI > Pp n, resource value -1). Omitting Pp defaults to resource 2
+// (modifyFunctionKeys), so only an explicit resource 4 disables
+// modifyOtherKeys.
+func (t *Terminal) disableModifyOtherKeys() {
+	for i := 0; i < t.np; i++ {
+		if t.arg(i, 2) == 4 {
+			t.modifyOtherKeys = 0
+		}
+	}
+}
+
+// answerModifyOtherKeys answers XTQMODKEYS (CSI ? 4 m) with CSI > 4 ; level m.
+func (t *Terminal) answerModifyOtherKeys() {
+	b := append(t.scratch[:0], "\x1b[>4;"...)
+	b = strconv.AppendUint(b, uint64(t.modifyOtherKeys), 10)
+	t.send(append(b, 'm'))
 }
 
 // answerKittyFlags answers CSI ? u with the active screen's flags.
@@ -77,30 +124,33 @@ func (t *Terminal) kittyPop(count int) {
 
 // EncodeKeyEvent turns one key event into the bytes a program reading the
 // terminal expects. flags is the active screen's kitty keyboard enhancement
-// flags; with no flags it is exactly EncodeKey.
-func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte {
+// flags; with no flags it is exactly EncodeKey with backspace for its key.
+// Application shortcut ownership is decided by the caller, not the encoder.
+func EncodeKeyEvent(event gfx.KeyEvent, flags uint32, appCursorKeys bool, backspace byte) []byte {
+	return EncodeKeyEventWithModifyOtherKeys(event, flags, 0, appCursorKeys, backspace)
+}
+
+// EncodeKeyEventWithModifyOtherKeys turns one key event into the bytes a
+// program reading the terminal expects, honoring kitty keyboard enhancement
+// flags first, then xterm modifyOtherKeys (levels 1 and 2), and finally legacy
+// xterm encoding.
+func EncodeKeyEventWithModifyOtherKeys(event gfx.KeyEvent, flags uint32, modifyOtherKeys uint8, appCursorKeys bool, backspace byte) []byte {
 	flags &= kittySupportedFlags
-	// A line edit is the Control chord it stands for, so the program gets what
-	// that chord sends in its keyboard mode: a control character, or the kitty
-	// escape code of a program that reports every key.
-	if letter, ok := commandLineEdit(event.Key, event.Modifiers); ok {
-		event.Key, event.Modifiers, event.Text, event.Typed = ui.KeyUnknown, ui.ModifierControl, letter, ""
-	}
 	if flags == 0 {
 		if event.Release {
 			return nil
 		}
+		if modifyOtherKeys > 0 {
+			if seq := encodeModifyOtherKey(event, modifyOtherKeys, backspace); seq != nil {
+				return seq
+			}
+		}
 		// Raw printable keys carry their shifted text in Typed; legacy text
 		// events do not set it, so this only matters across a mode change.
-		if event.Key == ui.KeyUnknown && event.Typed != "" && event.Modifiers&(ui.ModifierControl|ui.ModifierAlt|ui.ModifierMeta) == 0 {
+		if event.Key == gfx.KeyUnknown && event.Typed != "" && event.Modifiers&(gfx.ModifierControl|gfx.ModifierAlt|gfx.ModifierMeta) == 0 {
 			return []byte(event.Typed)
 		}
-		return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys)
-	}
-	// Command chords belong to the application, as they do in legacy mode.
-	// A Command modifier key itself is a key event when all keys are reported.
-	if event.Modifiers&ui.ModifierMeta != 0 && !event.Key.IsModifier() {
-		return nil
+		return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys, backspace)
 	}
 	if event.Key.IsModifier() && flags&8 == 0 {
 		return nil
@@ -123,18 +173,14 @@ func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte 
 	// them after a program that changed the mode exits. With Shift, Alt or
 	// Control they have no legacy form to preserve, and programs such as Codex
 	// tell Shift+Enter (newline) from Enter (submit) only by its escape code.
-	plain := event.Modifiers&(ui.ModifierShift|ui.ModifierAlt|ui.ModifierControl) == 0
-	exception := plain && (event.Key == ui.KeyEnter || event.Key == ui.KeyTab || event.Key == ui.KeyBackspace)
+	plain := event.Modifiers&(gfx.ModifierShift|gfx.ModifierAlt|gfx.ModifierControl|gfx.ModifierMeta) == 0
+	exception := plain && (event.Key == gfx.KeyEnter || event.Key == gfx.KeyTab || event.Key == gfx.KeyBackspace)
 	if namedOK && exception && flags&8 == 0 {
 		if event.Release {
 			return nil
 		}
-		return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys)
+		return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys, backspace)
 	}
-	if !namedOK && event.Release && flags&8 == 0 {
-		return nil
-	}
-
 	csiu := kittyUsesCSI(event, flags, namedOK, exception)
 	eventType, includeEvent := 1, flags&2 != 0
 	if includeEvent && event.Release {
@@ -149,7 +195,7 @@ func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte 
 			return nil
 		}
 		if namedOK {
-			return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys)
+			return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys, backspace)
 		}
 		text := event.Typed
 		if text == "" {
@@ -158,8 +204,8 @@ func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte 
 		if text == "" {
 			return nil
 		}
-		if event.Modifiers&(ui.ModifierControl|ui.ModifierAlt) != 0 {
-			return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys)
+		if event.Modifiers&(gfx.ModifierControl|gfx.ModifierAlt) != 0 {
+			return EncodeKey(event.Key, event.Modifiers, event.Text, appCursorKeys, backspace)
 		}
 		return []byte(text)
 	}
@@ -172,7 +218,7 @@ func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte 
 	}
 
 	shifted, hasShifted := 0, false
-	if flags&4 != 0 && !namedOK && event.Modifiers&ui.ModifierShift != 0 && event.Typed != "" {
+	if flags&4 != 0 && !namedOK && event.Modifiers&gfx.ModifierShift != 0 && event.Typed != "" {
 		if character, size := utf8.DecodeRuneInString(event.Typed); size == len(event.Typed) && character != utf8.RuneError && int(character) != code {
 			shifted, hasShifted = int(character), true
 		}
@@ -186,8 +232,8 @@ func EncodeKeyEvent(event ui.KeyEvent, flags uint32, appCursorKeys bool) []byte 
 
 // kittyUsesCSI reports whether a key event must use the kitty escape form
 // rather than legacy bytes.
-func kittyUsesCSI(event ui.KeyEvent, flags uint32, named, exception bool) bool {
-	if flags&8 != 0 {
+func kittyUsesCSI(event gfx.KeyEvent, flags uint32, named, exception bool) bool {
+	if flags&8 != 0 || event.Modifiers&gfx.ModifierMeta != 0 {
 		return true
 	}
 	if named {
@@ -198,7 +244,7 @@ func kittyUsesCSI(event ui.KeyEvent, flags uint32, named, exception bool) bool {
 		}
 		return flags&(1|2) != 0
 	}
-	return flags&1 != 0 && event.Modifiers&(ui.ModifierControl|ui.ModifierAlt) != 0
+	return flags&1 != 0 && event.Modifiers&(gfx.ModifierControl|gfx.ModifierAlt) != 0
 }
 
 // kittyNamedKey maps a non-text key to its kitty functional code or final.
@@ -208,72 +254,72 @@ type kittyKeySpec struct {
 	tilde bool
 }
 
-func kittyNamedKey(key ui.Key) (kittyKeySpec, bool) {
+func kittyNamedKey(key gfx.Key) (kittyKeySpec, bool) {
 	switch key {
-	case ui.KeyEscape:
+	case gfx.KeyEscape:
 		return kittyKeySpec{code: 27}, true
-	case ui.KeyEnter:
+	case gfx.KeyEnter:
 		return kittyKeySpec{code: 13}, true
-	case ui.KeyTab:
+	case gfx.KeyTab:
 		return kittyKeySpec{code: 9}, true
-	case ui.KeyBackspace:
+	case gfx.KeyBackspace:
 		return kittyKeySpec{code: 127}, true
-	case ui.KeyUp:
+	case gfx.KeyUp:
 		return kittyKeySpec{code: 1, final: 'A'}, true
-	case ui.KeyDown:
+	case gfx.KeyDown:
 		return kittyKeySpec{code: 1, final: 'B'}, true
-	case ui.KeyRight:
+	case gfx.KeyRight:
 		return kittyKeySpec{code: 1, final: 'C'}, true
-	case ui.KeyLeft:
+	case gfx.KeyLeft:
 		return kittyKeySpec{code: 1, final: 'D'}, true
-	case ui.KeyHome:
+	case gfx.KeyHome:
 		return kittyKeySpec{code: 1, final: 'H'}, true
-	case ui.KeyEnd:
+	case gfx.KeyEnd:
 		return kittyKeySpec{code: 1, final: 'F'}, true
-	case ui.KeyInsert:
+	case gfx.KeyInsert:
 		return kittyKeySpec{code: 2, tilde: true}, true
-	case ui.KeyDelete:
+	case gfx.KeyDelete:
 		return kittyKeySpec{code: 3, tilde: true}, true
-	case ui.KeyPageUp:
+	case gfx.KeyPageUp:
 		return kittyKeySpec{code: 5, tilde: true}, true
-	case ui.KeyPageDown:
+	case gfx.KeyPageDown:
 		return kittyKeySpec{code: 6, tilde: true}, true
-	case ui.KeyF1:
+	case gfx.KeyF1:
 		return kittyKeySpec{code: 1, final: 'P'}, true
-	case ui.KeyF2:
+	case gfx.KeyF2:
 		return kittyKeySpec{code: 1, final: 'Q'}, true
-	case ui.KeyF3:
+	case gfx.KeyF3:
 		return kittyKeySpec{code: 1, final: 'R'}, true
-	case ui.KeyF4:
+	case gfx.KeyF4:
 		return kittyKeySpec{code: 1, final: 'S'}, true
-	case ui.KeyF5, ui.KeyF6, ui.KeyF7, ui.KeyF8, ui.KeyF9, ui.KeyF10, ui.KeyF11, ui.KeyF12:
-		return kittyKeySpec{code: functionNumbers[key-ui.KeyF5], tilde: true}, true
-	case ui.KeyShiftLeft:
+	case gfx.KeyF5, gfx.KeyF6, gfx.KeyF7, gfx.KeyF8, gfx.KeyF9, gfx.KeyF10, gfx.KeyF11, gfx.KeyF12:
+		return kittyKeySpec{code: functionNumbers[key-gfx.KeyF5], tilde: true}, true
+	case gfx.KeyShiftLeft:
 		return kittyKeySpec{code: 57441}, true
-	case ui.KeyShiftRight:
+	case gfx.KeyShiftRight:
 		return kittyKeySpec{code: 57447}, true
-	case ui.KeyControlLeft:
+	case gfx.KeyControlLeft:
 		return kittyKeySpec{code: 57442}, true
-	case ui.KeyControlRight:
+	case gfx.KeyControlRight:
 		return kittyKeySpec{code: 57448}, true
-	case ui.KeyAltLeft:
+	case gfx.KeyAltLeft:
 		return kittyKeySpec{code: 57443}, true
-	case ui.KeyAltRight:
+	case gfx.KeyAltRight:
 		return kittyKeySpec{code: 57449}, true
-	case ui.KeyMetaLeft:
+	case gfx.KeyMetaLeft:
 		return kittyKeySpec{code: 57444}, true
-	case ui.KeyMetaRight:
+	case gfx.KeyMetaRight:
 		return kittyKeySpec{code: 57450}, true
 	}
 	return kittyKeySpec{}, false
 }
 
 // kittyTextCode is the unshifted Unicode code point of a key that types text.
-func kittyTextCode(key ui.Key, text string) (int, bool) {
-	if key == ui.KeySpace {
+func kittyTextCode(key gfx.Key, text string) (int, bool) {
+	if key == gfx.KeySpace {
 		return ' ', true
 	}
-	if key != ui.KeyUnknown || text == "" {
+	if key != gfx.KeyUnknown || text == "" {
 		return 0, false
 	}
 	character, size := utf8.DecodeRuneInString(text)
@@ -285,18 +331,18 @@ func kittyTextCode(key ui.Key, text string) (int, bool) {
 
 // kittyModifiers encodes the six modifiers the protocol knows, plus the four
 // it adds; Viva's Meta bit is the protocol's super on every platform.
-func kittyModifiers(modifiers ui.Modifiers) int {
+func kittyModifiers(modifiers gfx.Modifiers) int {
 	value := 1
-	if modifiers&ui.ModifierShift != 0 {
+	if modifiers&gfx.ModifierShift != 0 {
 		value += 1
 	}
-	if modifiers&ui.ModifierAlt != 0 {
+	if modifiers&gfx.ModifierAlt != 0 {
 		value += 2
 	}
-	if modifiers&ui.ModifierControl != 0 {
+	if modifiers&gfx.ModifierControl != 0 {
 		value += 4
 	}
-	if modifiers&ui.ModifierMeta != 0 {
+	if modifiers&gfx.ModifierMeta != 0 {
 		value += 8
 	}
 	return value
@@ -367,4 +413,139 @@ func kittyTextCodepoints(text string) string {
 		first = false
 	}
 	return string(b)
+}
+
+// encodeModifyOtherKey encodes modified keys according to xterm's
+// modifyOtherKeys resource (CSI 27 ; mod ; code ~). Level 1 covers chords that
+// have no distinct legacy representation (such as Shift+Enter, Ctrl+Enter and
+// Ctrl+punctuation); level 2 covers all modified special and printable keys
+// except bare Shift on printable text and Shift+Tab (which stays CSI Z).
+func encodeModifyOtherKey(event gfx.KeyEvent, level uint8, backspace byte) []byte {
+	if event.Key.IsModifier() || event.Modifiers&gfx.ModifierMeta != 0 {
+		return nil
+	}
+	shift := event.Modifiers&gfx.ModifierShift != 0
+	alt := event.Modifiers&gfx.ModifierAlt != 0
+	control := event.Modifiers&gfx.ModifierControl != 0
+	if !shift && !alt && !control {
+		return nil
+	}
+	mod := 1
+	if shift {
+		mod += 1
+	}
+	if alt {
+		mod += 2
+	}
+	if control {
+		mod += 4
+	}
+	encode := func(code int) []byte {
+		b := make([]byte, 0, 16)
+		b = append(b, '\x1b', '[', '2', '7', ';')
+		b = strconv.AppendInt(b, int64(mod), 10)
+		b = append(b, ';')
+		b = strconv.AppendInt(b, int64(code), 10)
+		return append(b, '~')
+	}
+
+	// Linux delivers Space as the named KeySpace, while Windows and macOS
+	// deliver Shift+Space on the raw character path as KeyUnknown with " ".
+	// Normalize both event forms so Space chords encode identically everywhere.
+	key := event.Key
+	if key == gfx.KeyUnknown && (event.Text == " " || (event.Text == "" && event.Typed == " ")) {
+		key = gfx.KeySpace
+	}
+
+	switch key {
+	case gfx.KeyEnter:
+		if level >= 2 || shift || control {
+			return encode(13)
+		}
+		return nil
+	case gfx.KeyTab:
+		if shift && !alt && !control {
+			return nil // Shift+Tab keeps legacy CSI Z (backtab)
+		}
+		if level >= 2 || control {
+			return encode(9)
+		}
+		return nil
+	case gfx.KeyEscape:
+		if level >= 2 || shift || control {
+			return encode(27)
+		}
+		return nil
+	case gfx.KeyBackspace:
+		code := int(DeleteByte)
+		if backspace != 0 {
+			code = int(backspace)
+		}
+		if level >= 2 || shift {
+			return encode(code)
+		}
+		return nil
+	case gfx.KeySpace:
+		if level >= 2 || shift {
+			return encode(' ')
+		}
+		return nil
+	case gfx.KeyUnknown:
+		// Bare Shift on printable text produces the shifted character itself.
+		if !control && !alt {
+			return nil
+		}
+		r, ok := modifyOtherKeysRune(event, shift)
+		if !ok {
+			return nil
+		}
+		if level >= 2 {
+			return encode(int(r))
+		}
+		// Level 1: encode Control chords that have no legacy C0 byte, and
+		// Control+Shift on letters (which otherwise collapse to Control+letter).
+		// Standard C0 chords such as Ctrl+a, Ctrl+_ (undo) and Ctrl+^ stay
+		// legacy when the fallback encoder actually produces a C0 byte.
+		if control {
+			if shift && r >= 'A' && r <= 'Z' {
+				return encode(int(r))
+			}
+			if textRune, ok := singlePrintableRune(event.Text); ok {
+				if _, legacy := controlCode(textRune); legacy {
+					return nil
+				}
+			}
+			return encode(int(r))
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func singlePrintableRune(s string) (rune, bool) {
+	if s == "" {
+		return 0, false
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	if size != len(s) || (r == utf8.RuneError && size == 1) || r < 0x20 || r == 0x7f {
+		return 0, false
+	}
+	return r, true
+}
+
+func modifyOtherKeysRune(event gfx.KeyEvent, shift bool) (rune, bool) {
+	if shift && event.Typed != "" {
+		if r, ok := singlePrintableRune(event.Typed); ok {
+			return r, true
+		}
+	}
+	r, ok := singlePrintableRune(event.Text)
+	if !ok {
+		return 0, false
+	}
+	if shift && r >= 'a' && r <= 'z' {
+		r -= 'a' - 'A'
+	}
+	return r, true
 }

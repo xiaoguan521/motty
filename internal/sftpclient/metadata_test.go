@@ -39,6 +39,14 @@ func entryNamed(t *testing.T, entries []Entry, name string) Entry {
 	return Entry{}
 }
 
+func entryNames(entries []Entry) []string {
+	names := make([]string, len(entries))
+	for index := range entries {
+		names[index] = entries[index].Name
+	}
+	return names
+}
+
 func TestListingCarriesTheOwnerAndTheNamesTheAccountFilesGive(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no numeric owners")
@@ -160,8 +168,14 @@ func TestSkippingExistingFilesMergesFoldersWithoutOverwriting(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(remote, "sub", "added.txt")); string(got) != "added" {
 		t.Fatalf("a missing file was not copied: %q", got)
 	}
+	wantSkipped := UploadSkips{Files: 1, Bytes: int64(len("NEW keep"))}
+	if result.Resumed != 0 || result.Skipped != wantSkipped || result.Bytes-result.Skipped.Bytes != int64(len("added")) {
+		t.Errorf("merge reported %d bytes, %d resumed, %+v skipped", result.Bytes, result.Resumed, result.Skipped)
+	}
 	if snapshot := snapshotOf(worker, id); snapshot.BytesDone != snapshot.BytesTotal {
 		t.Fatalf("progress %d of %d: skipped files count as done", snapshot.BytesDone, snapshot.BytesTotal)
+	} else if snapshot.Skipped != wantSkipped || snapshot.Resumed != 0 {
+		t.Errorf("snapshot reported %d resumed, %+v skipped", snapshot.Resumed, snapshot.Skipped)
 	}
 
 	// The same for a download.
@@ -177,6 +191,42 @@ func TestSkippingExistingFilesMergesFoldersWithoutOverwriting(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(back, "sub", "added.txt")); string(got) != "added" {
 		t.Fatalf("a missing local file was not fetched: %q", got)
+	}
+}
+
+func TestUploadSkipCountsEmptyFilesAndDistinguishesResumes(t *testing.T) {
+	worker, root := newProtocolWorker(t)
+	dir := t.TempDir()
+	local := filepath.Join(dir, "empty")
+	if err := os.WriteFile(local, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, queued := worker.QueueUpload(dir, "folder", true, ExistingFail)
+	if result := queueResult(t, id, queued, worker); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	id, queued = worker.QueueUpload(dir, "folder", true, ExistingSkip)
+	result := queueResult(t, id, queued, worker)
+	file, ok := snapshotOf(worker, id).Files.At(0)
+	if result.Err != nil || result.Skipped != (UploadSkips{Files: 1}) || !ok || file.State != TransferSkipped {
+		t.Fatalf("empty file skip = %+v, detail = %+v", result, file)
+	}
+	// A verified prefix, even a complete one, is a resume, not a skip.
+	if err := os.WriteFile(local, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := remotePartialPath("folder/empty", local)
+	if err := os.WriteFile(filepath.Join(root, partial), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, queued = worker.QueueUpload(dir, "folder", true, ExistingResume)
+	result = queueResult(t, id, queued, worker)
+	file, ok = snapshotOf(worker, id).Files.At(0)
+	if result.Err != nil || result.Resumed != 4 || result.Skipped != (UploadSkips{}) || !ok || file.State != TransferCompleted {
+		t.Fatalf("resumed upload = %+v, detail = %+v", result, file)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "folder", "empty")); err != nil || string(data) != "data" {
+		t.Fatalf("resumed contents = %q, %v", data, err)
 	}
 }
 
@@ -199,12 +249,22 @@ func TestAListingArrivesBeforeItsLinksResolve(t *testing.T) {
 	if link := entryNamed(t, first.Entries, "to-dir"); link.LinkTarget != "" || link.LinkDir {
 		t.Fatalf("the first result already resolved the link: %+v", link)
 	}
+	// The listing cannot place the link until its target is known, so it sits
+	// among the files here.
+	if got := strings.Join(entryNames(first.Entries), ","); got != "real,file.txt,to-dir" {
+		t.Fatalf("the unresolved listing's order = %s", got)
+	}
 	follow := waitResult(t, worker)
 	if follow.Err != nil || !follow.FollowUp || follow.Path != first.Path || follow.LinksPending {
 		t.Fatalf("follow-up = %+v", follow)
 	}
 	if link := entryNamed(t, follow.Entries, "to-dir"); !strings.HasSuffix(link.LinkTarget, "real") || !link.LinkDir {
 		t.Fatalf("the follow-up did not resolve the link: %+v", link)
+	}
+	// Now that the link is known to point at a folder, it is ordered with the
+	// folders instead of the files.
+	if got := strings.Join(entryNames(follow.Entries), ","); got != "real,to-dir,file.txt" {
+		t.Fatalf("the resolved listing's order = %s", got)
 	}
 }
 

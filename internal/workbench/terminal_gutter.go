@@ -4,19 +4,32 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/vivaui/viva/ui"
+	"motty/internal/term"
+
+	"github.com/vivaui/viva/gfx"
 )
 
 // terminalGutter is what the strip at the left of the terminal shows for each
-// line: its number, the time it was written, both, or nothing.
+// line: its number, the time its content was written, both, or nothing. The
+// strip belongs to logical lines: a soft-wrapped run paints its number and
+// time once, on the row that begins it, so a resize that rewraps the text into
+// more or fewer rows skips the extra rows and moves no number or time around
+// it. A program that repaints a line in place (top, a progress bar) moves that
+// line's time forward with every write.
 //
-// The gutter takes its width from the terminal's columns. The grid, the pty size
-// the remote is told, selection, links, find and mouse coordinates all start at
-// geometry.left, so moving that edge keeps every one of them consistent with
-// no overlay and no second coordinate system. The columns stay reserved on the
-// alternate screen too, where the strip is left empty: a full-screen program
-// then owns every cell it was told about, and entering or leaving it never
-// changes the size the remote sees.
+// The gutter takes its width from the terminal's columns, auto-sizing its
+// line-number block per terminal from gutterMinNumberChars up to
+// gutterMaxNumberChars as the line count crosses powers of ten. The grid, the
+// pty size the remote is told, selection, links, find and mouse coordinates all
+// start at geometry.left, so moving that edge keeps every one of them consistent
+// with no overlay and no second coordinate system.
+//
+// The strip is only for the main screen. The alternate screen has no history to
+// number, so the strip is neither painted nor given any columns there: a
+// full-screen program (tmux, vim, less) owns the whole width the pane affords
+// instead of rendering beside a blank strip. Opening or closing the alternate
+// screen therefore refits the grid and tells the remote the new size, and the
+// main scrollback reflows back to its narrower width when the program exits.
 type terminalGutter uint8
 
 const (
@@ -27,9 +40,10 @@ const (
 )
 
 const (
-	gutterNumberChars = 6 // up to 999999, then the low digits
-	gutterTimeChars   = 8 // HH:MM:SS
-	gutterRuleGap     = float32(16)
+	gutterMinNumberChars = 4 // 1..9999 without resizing: an ordinary session never crosses it
+	gutterMaxNumberChars = 6 // up to 999999, then the low digits
+	gutterTimeChars      = 8 // HH:MM:SS
+	gutterRuleGap        = float32(16)
 )
 
 func (gutter terminalGutter) String() string {
@@ -59,28 +73,77 @@ func terminalGutterFromString(value string) terminalGutter {
 func (gutter terminalGutter) numbers() bool { return gutter == gutterNumbers || gutter == gutterBoth }
 func (gutter terminalGutter) times() bool   { return gutter == gutterTime || gutter == gutterBoth }
 
-// chars is the gutter's text width in cells.
-func (gutter terminalGutter) chars() int {
+// gutterNumberDigits is the cell count needed to show line, clamped to the
+// gutter's minimum and maximum digit width. Lines past 999999 wrap to their
+// low six digits, so the column stays at gutterMaxNumberChars once reached.
+func gutterNumberDigits(line uint64) int {
+	digits := 1
+	for ; line >= 10 && digits < gutterMaxNumberChars; line /= 10 {
+		digits++
+	}
+	return max(digits, gutterMinNumberChars)
+}
+
+// gutterNumberChars is the digit columns reserved for t's line numbers. It
+// grows monotonically at powers of ten up to gutterMaxNumberChars and never
+// advances from the alternate screen or mid-synchronized update, so a program's
+// momentary rows or a scrolling history do not jump the digit column. The
+// alternate screen takes no gutter at all (see gutterWidthFor), so this only
+// sizes the strip on the main screen.
+func (t *terminal) gutterNumberChars() int {
+	if t == nil {
+		return gutterMinNumberChars
+	}
+	chars := max(t.gutterDigits, gutterMinNumberChars)
+	if t.screen == nil || t.screen.Modes().AltScreen || t.sync != nil {
+		return chars
+	}
+	if needed := gutterNumberDigits(t.cursorLine()); needed > chars {
+		chars = needed
+		t.gutterDigits = chars
+	}
+	return chars
+}
+
+// chars is the gutter's text width in cells for a number column of numberChars digits.
+func (gutter terminalGutter) chars(numberChars int) int {
 	n := 0
 	if gutter.numbers() {
-		n += gutterNumberChars
+		n += numberChars
 	}
 	if gutter.times() {
 		n += gutterTimeChars
 	}
-	if n == gutterNumberChars+gutterTimeChars {
+	if gutter.numbers() && gutter.times() {
 		n++ // a cell between the two
 	}
 	return n
 }
 
-// gutterWidth is the pixels the gutter takes from the left of the grid.
-func (state *State) gutterWidth() float32 {
-	chars := state.terminalGutter.chars()
-	if chars == 0 || state.cellWidth <= 0 {
+// gutterWidthFor is the pixels the gutter takes from the left of t's grid. A
+// full-screen program on the alternate screen gets the whole width: the strip
+// takes no columns there (see terminalGutter).
+func (state *State) gutterWidthFor(t *terminal) float32 {
+	if state.terminalGutter == gutterOff || state.cellWidth <= 0 {
+		return 0
+	}
+	if t != nil && t.screen != nil && t.screen.Modes().AltScreen {
+		return 0
+	}
+	numberChars := 0
+	if state.terminalGutter.numbers() {
+		numberChars = t.gutterNumberChars()
+	}
+	chars := state.terminalGutter.chars(numberChars)
+	if chars == 0 {
 		return 0
 	}
 	return snap(float32(chars)*state.cellWidth) + gutterRuleGap
+}
+
+// gutterWidth is the pixels the gutter takes for a default (minimum-width) terminal.
+func (state *State) gutterWidth() float32 {
+	return state.gutterWidthFor(nil)
 }
 
 func (state *State) wallSeconds() int64 {
@@ -105,13 +168,57 @@ func (state *State) setTerminalGutter(gutter terminalGutter) bool {
 		return false
 	}
 	state.terminalGutter = gutter
+	state.applyTerminalGutter()
+	return true
+}
+
+// toggleTerminalGutterNumbers shows or hides the line numbers in the strip,
+// leaving the timestamps as they were.
+func (state *State) toggleTerminalGutterNumbers() {
+	gutter := gutterOff
+	switch {
+	case state.terminalGutter.numbers() && state.terminalGutter.times():
+		gutter = gutterTime
+	case state.terminalGutter.numbers():
+		gutter = gutterOff
+	case state.terminalGutter.times():
+		gutter = gutterBoth
+	default:
+		gutter = gutterNumbers
+	}
+	if state.setTerminalGutter(gutter) {
+		state.save()
+	}
+}
+
+// toggleTerminalGutterTime shows or hides the timestamps in the strip, leaving
+// the line numbers as they were.
+func (state *State) toggleTerminalGutterTime() {
+	gutter := gutterOff
+	switch {
+	case state.terminalGutter.numbers() && state.terminalGutter.times():
+		gutter = gutterNumbers
+	case state.terminalGutter.times():
+		gutter = gutterOff
+	case state.terminalGutter.numbers():
+		gutter = gutterBoth
+	default:
+		gutter = gutterTime
+	}
+	if state.setTerminalGutter(gutter) {
+		state.save()
+	}
+}
+
+// applyTerminalGutter applies the strip the page's choice already wrote to the
+// terminals that are open and refits them to its width.
+func (state *State) applyTerminalGutter() {
 	for index := range state.sessions {
 		if t := state.sessions[index].term; t != nil {
 			state.stampTerminal(t)
 		}
 	}
 	state.fitTerminals()
-	return true
 }
 
 // gutterEntry caches the text of one row's gutter so a repaint of unchanged
@@ -131,47 +238,77 @@ type gutterEntry struct {
 // scheme, with the time a step quieter than the line number. Mono matters: a plain label
 // is set in the proportional face, where digits differ in width and the time
 // column wobbles; MonoFace alone only picks which fixed-pitch font Mono uses.
-func gutterStyles(size float32, face ui.MonoFace, pal *palette) (number, written ui.TextStyle) {
-	cyan := ui.RGB(pal.ansi[14][0], pal.ansi[14][1], pal.ansi[14][2])
+func gutterStyles(size float32, face gfx.MonoFace, pal *palette) (number, written gfx.TextStyle) {
+	cyan := gfx.RGB(pal.ansi[14][0], pal.ansi[14][1], pal.ansi[14][2])
 	// Cyan thinned over a light background loses contrast fast, so a scheme with
 	// dark text gets a firmer tone.
 	numberAlpha, writtenAlpha := float32(0.85), float32(0.65)
 	if fg := pal.termFG; fg.Red+fg.Green+fg.Blue < 1.5 {
 		numberAlpha, writtenAlpha = 1, 0.85
 	}
-	number = ui.TextStyle{Size: size, Color: withAlpha(cyan, numberAlpha), Mono: true, MonoFace: face}
+	number = gfx.TextStyle{Size: size, Color: withAlpha(cyan, numberAlpha), Mono: true, MonoFace: face}
 	written = number
 	written.Color = withAlpha(cyan, writtenAlpha)
 	return number, written
 }
 
+// rowHasGutterContent reports whether row still holds visible content or wraps
+// onto the next row, so cursor-up progress redraws keep numbering lines below
+// the active cursor without revealing untouched or erased blank rows at the
+// bottom of the grid.
+func rowHasGutterContent(line term.Row) bool {
+	if line.Wrapped || len(line.Marks) > 0 {
+		return true
+	}
+	limit := min(line.Used, len(line.Cells))
+	for _, cell := range line.Cells[:limit] {
+		if (cell.R != 0 && cell.R != ' ') || cell.BG != 0 || cell.Attr&(term.Underline|term.Inverse|term.Strike) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // paintGutter draws the strip for row. entry is the row's cache entry. The
 // number is right-aligned against the rule's side of its block so the digits
 // line up whatever their count; the time starts after it.
-func (state *State) paintGutter(canvas *ui.Canvas, entry *rowEntry, t *terminal, geometry terminalGeometry, row int, y float32, number, written ui.TextStyle) {
+// A row that continues the line above it shows nothing: the line keeps the number
+// and time of the row that begins it, so rewrapping leaves the strip as it was.
+func (state *State) paintGutter(canvas *gfx.Canvas, entry *rowEntry, t *terminal, geometry terminalGeometry, row int, y float32, number, written gfx.TextStyle) {
+	numbers, heads := t.presentedGutter()
+	var lineNumber uint64
+	if t.unwrapActive() && len(numbers) > 0 {
+		index := row - t.unwrapped.fragments[0].source
+		lineNumber = numbers[0] + uint64(t.unwrapped.fragments[index].y) - uint64(t.unwrapped.topY)
+	} else if row < 0 || row >= len(heads) || row >= len(numbers) || !heads[row] {
+		return
+	} else {
+		lineNumber = numbers[row]
+	}
+
 	mode := state.terminalGutter
-	line := t.screen.Row(row)
-	lineNumber := t.screen.LineNumber(row)
+	line := t.presentedRow(row)
 	cached := &entry.gutter
 	if cached.mode != mode || cached.number != lineNumber || cached.at != line.Written || (cached.line == "" && cached.written == "") {
 		cached.number, cached.at, cached.mode = lineNumber, line.Written, mode
 		cached.line, cached.written = formatGutter(mode, lineNumber, line.Written)
 	}
-	left := geometry.left - state.gutterWidth()
+	numberChars := t.gutterNumberChars()
+	left := geometry.left - state.gutterWidthFor(t)
 	if cached.line != "" {
-		width := float32(gutterNumberChars) * state.cellWidth
-		canvas.LabelAligned(cached.line, ui.Rect{X: left, Y: y, Width: width, Height: state.cellHeight}, number, ui.AlignRight)
+		width := float32(numberChars) * state.cellWidth
+		canvas.LabelAligned(cached.line, gfx.Rect{X: left, Y: y, Width: width, Height: state.cellHeight}, number, gfx.AlignRight)
 		left += width + state.cellWidth
 	}
 	if cached.written != "" {
-		canvas.Label(cached.written, ui.Rect{X: left, Y: y, Width: float32(gutterTimeChars)*state.cellWidth + 1, Height: state.cellHeight}, written)
+		canvas.Label(cached.written, gfx.Rect{X: left, Y: y, Width: float32(gutterTimeChars)*state.cellWidth + 1, Height: state.cellHeight}, written)
 	}
 }
 
 // formatGutter is the two texts of a gutter: the line number and the time.
 func formatGutter(mode terminalGutter, number uint64, written int64) (line, at string) {
 	if mode.numbers() {
-		var scratch [gutterNumberChars]byte
+		var scratch [gutterMaxNumberChars]byte
 		line = string(strconv.AppendUint(scratch[:0], number%1000000, 10))
 	}
 	if mode.times() && written != 0 {

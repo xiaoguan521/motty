@@ -8,7 +8,15 @@ import (
 
 func deckWith(t *testing.T, panes ...int) (*Deck, []WorkspaceID, SessionID) {
 	t.Helper()
+	return deckWithLimit(t, DefaultMaxPanes, panes...)
+}
+
+// deckWithLimit builds workspaces holding panes at a given pane ceiling, which
+// a test that fills one workspace needs.
+func deckWithLimit(t *testing.T, limit int, panes ...int) (*Deck, []WorkspaceID, SessionID) {
+	t.Helper()
 	deck := &Deck{}
+	deck.SetPaneLimit(limit)
 	next := SessionID(1)
 	var ids []WorkspaceID
 	for index, count := range panes {
@@ -117,10 +125,10 @@ func TestDockAfterAndVerticalPlaceTheTabOnTheOtherSides(t *testing.T) {
 }
 
 func TestDockRefusesWhatDoesNotFitOrMakesNoSense(t *testing.T) {
-	deck, ids, _ := deckWith(t, 5, 4)
+	deck, ids, _ := deckWithLimit(t, MaxPanes, MaxPanes-1, 2)
 	target := deck.Panes(ids[0], nil)[0].ID
 	if deck.CanDock(ids[0], ids[1]) {
-		t.Fatal("nine panes fit in a workspace of eight")
+		t.Fatalf("%d panes fit in a workspace of %d", MaxPanes+1, MaxPanes)
 	}
 	before := deck.DTO()
 	if _, err := deck.Dock(ids[0], ids[1], target, Horizontal, After); !errors.Is(err, ErrPaneLimit) {
@@ -161,7 +169,7 @@ func TestInsertPutsAPaneBeforeItsTarget(t *testing.T) {
 func TestExportThenImportMovesATabBetweenDecksWithFreshIdentifiers(t *testing.T) {
 	source, ids, _ := deckWith(t, 3, 1)
 	target, targetIDs, _ := deckWith(t, 2)
-	if err := source.SetContext(ids[0], ContextState{Kind: ContextSFTP, Open: true, Width: 404, Side: ContextRight}); err != nil {
+	if err := source.SetContext(ids[0], ContextState{Kind: ContextSFTP, Open: true, Width: 404}); err != nil {
 		t.Fatal(err)
 	}
 	dto, ok := source.ExportWorkspace(ids[0])
@@ -188,7 +196,7 @@ func TestExportThenImportMovesATabBetweenDecksWithFreshIdentifiers(t *testing.T)
 	if !slices.Equal(got, []SessionID{101, 102, 103}) {
 		t.Fatalf("sessions %v", got)
 	}
-	if context, ok := target.Context(id); !ok || context != (ContextState{Kind: ContextSFTP, Open: true, Width: 404, Side: ContextRight}) {
+	if context, ok := target.Context(id); !ok || context != (ContextState{Kind: ContextSFTP, Open: true, Width: 404}) {
 		t.Fatalf("context %+v, %t", context, ok)
 	}
 	if err := target.Validate(); err != nil {
@@ -212,6 +220,27 @@ func TestExportThenImportMovesATabBetweenDecksWithFreshIdentifiers(t *testing.T)
 	}
 }
 
+func TestImportPreservesWorkspaceAboveDestinationPaneLimit(t *testing.T) {
+	source, ids, _ := deckWithLimit(t, 20, 13)
+	dto, ok := source.ExportWorkspace(ids[0])
+	if !ok {
+		t.Fatal("no source workspace")
+	}
+
+	target, _, _ := deckWithLimit(t, 12)
+	imported, err := target.Import(dto, nil, 0)
+	if err != nil {
+		t.Fatalf("moving a workspace above the destination limit: %v", err)
+	}
+	if got := len(target.Panes(imported, nil)); got != 13 {
+		t.Fatalf("imported panes = %d, want 13", got)
+	}
+	panes := target.Panes(imported, nil)
+	if _, err := target.Split(imported, panes[0].ID, Vertical); err == nil {
+		t.Fatal("an imported workspace above the limit accepted another pane")
+	}
+}
+
 func TestImportRefusesASessionThatIsAlreadyHereAndABrokenTab(t *testing.T) {
 	source, ids, _ := deckWith(t, 1)
 	target, _, _ := deckWith(t, 1)
@@ -230,5 +259,41 @@ func TestImportRefusesASessionThatIsAlreadyHereAndABrokenTab(t *testing.T) {
 	empty := dto
 	if id, err := target.Import(empty, map[SessionID]SessionID{}, 5); err != nil || target.Panes(id, nil)[0].SessionID != 0 {
 		t.Fatalf("unmapped sessions leave panes empty: %v", err)
+	}
+}
+
+func TestUndockMakesAPaneATabOfItsOwnAndKeepsItsSession(t *testing.T) {
+	deck, ids, _ := deckWith(t, 3, 1)
+	panes := deck.Panes(ids[0], nil)
+	moved := panes[1]
+	id, err := deck.Undock(ids[0], moved.ID, "moved", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deck.ActiveWorkspace(); got != id {
+		t.Fatalf("active tab = %d, want the new tab %d", got, id)
+	}
+	if got := titles(deck); got != "AmovedB" {
+		t.Fatalf("tab order = %q, want AmovedB", got)
+	}
+	if left := deck.Panes(ids[0], nil); len(left) != 2 {
+		t.Fatalf("source keeps %d panes, want 2", len(left))
+	}
+	if _, _, ok := deck.PaneForSession(moved.SessionID); !ok {
+		t.Fatal("the session lost its pane")
+	}
+	if workspace, _, _ := deck.PaneForSession(moved.SessionID); workspace != id {
+		t.Fatalf("session is in tab %d, want %d", workspace, id)
+	}
+	if err := deck.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUndockRefusesTheOnlyPaneOfATab(t *testing.T) {
+	deck, ids, _ := deckWith(t, 1)
+	pane := deck.Panes(ids[0], nil)[0]
+	if _, err := deck.Undock(ids[0], pane.ID, "x", 0); !errors.Is(err, ErrUndockOnly) {
+		t.Fatalf("err = %v, want ErrUndockOnly", err)
 	}
 }

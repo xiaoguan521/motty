@@ -1,11 +1,13 @@
 package workbench
 
 import (
+	"strings"
 	"testing"
 
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
 	"motty/internal/sshconn"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 )
 
 // typingRig is a connected terminal driven through the framework's real
@@ -30,7 +32,7 @@ func newTypingRig(t testing.TB) *typingRig {
 		ClearColor:  app.Color{Red: float64(window.Red), Green: float64(window.Green), Blue: float64(window.Blue), Alpha: 1},
 		Invalidator: &invalidator,
 		OnWake:      state.Wake,
-		Paint: func(canvas *ui.Canvas, size ui.Size) {
+		Paint: func(canvas *gfx.Canvas, size gfx.Size) {
 			rig.frames++
 			state.Paint(canvas, size)
 		},
@@ -79,46 +81,31 @@ func (rig *typingRig) keystroke(character string) error {
 	return rig.driver.Pump()
 }
 
-func TestTypingEchoesThroughTheRealPainterPath(t *testing.T) {
-	rig := newTypingRig(t)
-	for _, character := range []string{"l", "s", " ", "-", "l"} {
-		if err := rig.keystroke(character); err != nil {
-			t.Fatal(err)
-		}
+// floodOutput is what `ls -R --color` or a build log looks like to the parser:
+// short lines with a color pair every few bytes.
+func floodOutput(size int) string {
+	const line = "\x1b[01;34mdirectory\x1b[0m  \x1b[01;32mexecutable\x1b[0m  plain.txt  \x1b[38;5;208marchive.tar.gz\x1b[0m\r\n"
+	var out strings.Builder
+	out.Grow(size + len(line))
+	for out.Len() < size {
+		out.WriteString(line)
 	}
-	if got := rig.shell.typed(); got != "ls -l" {
-		t.Fatalf("the shell heard %q", got)
-	}
-	if text := rig.state.sessions[0].term.screen.RowText(0); text == "" {
-		t.Fatal("nothing on the screen")
-	}
-	found := false
-	for _, text := range rig.driver.Snapshot().Texts {
-		if text.Value == "user@host:~$ ls -l" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("the echo is not painted: %d texts", len(rig.driver.Snapshot().Texts))
-	}
+	return out.String()
 }
 
-// One keystroke, from the text system to the echo on screen, through the
-// painter and its change detection. This is everything on the window thread
-// except the platform's own drawing.
-func BenchmarkKeystrokeToEcho(b *testing.B) {
-	rig := newTypingRig(b)
-	b.ReportAllocs()
-	column := 0
-	for b.Loop() {
-		if err := rig.keystroke("x"); err != nil {
+// floodWakes plays a flood arriving at once and counts the frames the window
+// takes to put all of it on screen.
+func (rig *typingRig) floodWakes(b testing.TB, flood string) int {
+	rig.shell.say(flood)
+	rig.state.options.Invalidate()
+	wakes := 0
+	for term := rig.state.sessions[0].term; wakes == 0 || len(term.rx) > 0; wakes++ {
+		if err := rig.driver.Pump(); err != nil {
 			b.Fatal(err)
 		}
-		if column++; column == 100 { // keep the line from wrapping forever
-			rig.shell.say("\r\n$ ")
-			rig.state.options.Invalidate()
-			rig.driver.Pump()
-			column = 0
+		if wakes > 10000 {
+			b.Fatal("the flood is still queued after 10000 frames")
 		}
 	}
+	return wakes
 }

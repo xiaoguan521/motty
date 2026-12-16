@@ -2,62 +2,74 @@ package workbench
 
 import (
 	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 )
 
 var (
-	hitSnippetMenuDismiss = tree.ID(snippetsHits, "snippet-menu-dismiss")
-	hitSnippetMenuSend    = tree.ID(snippetsHits, "snippet-menu-send")
-	hitSnippetMenuEdit    = tree.ID(snippetsHits, "snippet-menu-edit")
-	hitSnippetMenuDelete  = tree.ID(snippetsHits, "snippet-menu-delete")
+	hitSnippetMenuDismiss   = tree.ID(snippetsHits, "snippet-menu-dismiss")
+	hitSnippetMenuSend      = tree.ID(snippetsHits, "snippet-menu-send")
+	hitSnippetMenuEdit      = tree.ID(snippetsHits, "snippet-menu-edit")
+	hitSnippetMenuCopy      = tree.ID(snippetsHits, "snippet-menu-copy")
+	hitSnippetMenuDelete    = tree.ID(snippetsHits, "snippet-menu-delete")
+	hitSnippetMenuUp        = tree.ID(snippetsHits, "snippet-menu-up")
+	hitSnippetMenuDown      = tree.ID(snippetsHits, "snippet-menu-down")
+	hitSnippetMenuMoveGroup = tree.ID(snippetsHits, "snippet-menu-move-group")
 )
 
 // snippetMenu is the right-click menu of a row of the Snippets page: which
 // snippet, and where it was asked for. Closed, it costs nothing.
 type snippetMenu struct {
-	open  bool
-	pick  bool // lists the terminals to send to, instead of the row's actions
-	index int
-	at    ui.Point
-}
-
-// snippetMenuPointer closes an open menu on a secondary press outside it. Opening
-// it is the paint of a row (openSnippetMenuOn), where the row is declared.
-func (state *State) snippetMenuPointer(event ui.PointerEvent) (ui.EventResult, bool) {
-	if event.Kind != ui.PointerDown || event.Button == ui.PointerButtonNone || event.Button == ui.PointerButtonPrimary {
-		return ui.EventResult{}, false
-	}
-	if state.snippetMenu.open && event.Target == hitSnippetMenuDismiss {
-		state.snippetMenu.open = false
-		return ui.EventResult{Handled: true, Repaint: true}, true
-	}
-	return ui.EventResult{}, false
+	open       bool
+	pick       bool // lists the terminals to send to, instead of the row's actions
+	fromPicker bool
+	fromBar    bool // opened from a chip of the command bar, not from the page
+	index      int
+	name       string // the snippet the menu was opened on, to notice a rebuilt list
+	at         gfx.Point
 }
 
 // openSnippetMenuOn is called while painting a snippet row: when this paint is the
 // event pass of a secondary press on that row it selects the row and opens its
 // menu there.
-func (state *State) openSnippetMenuOn(canvas *ui.Canvas, id ui.ID, index int) {
+func (state *State) openSnippetMenuOn(canvas *gfx.Canvas, id gfx.ID, index int) {
 	event, ok := canvas.PointerOn(id)
-	if !ok || event.Kind != ui.PointerDown || event.Button != ui.PointerButtonSecondary || state.modal != modalNone || state.activeSection != sectionSnippets {
+	if !ok || event.Kind != gfx.PointerDown || event.Button != gfx.PointerButtonSecondary || state.modal != modalNone || state.activeSection != sectionSnippets {
 		return
 	}
 	state.snippets.selected = index
-	state.snippetMenu = snippetMenu{open: true, index: index, at: ui.Point{X: event.X, Y: event.Y}}
+	state.snippetMenu = snippetMenu{open: true, index: index, name: state.snippets.list[index].Name, at: gfx.Point{X: event.X, Y: event.Y}}
 	canvas.Consume()
 }
 
-func (state *State) paintSnippetMenu(canvas *ui.Canvas, viewport ui.Rect) {
+// openSnippetBarMenuOn is the same for a chip of the command bar: a secondary
+// press opens the snippet's own menu there, so a command added to the bar can
+// still be edited or removed without leaving the terminal page.
+func (state *State) openSnippetBarMenuOn(canvas *gfx.Canvas, id gfx.ID, index int) {
+	event, ok := canvas.PointerOn(id)
+	if !ok || event.Kind != gfx.PointerDown || event.Button != gfx.PointerButtonSecondary || state.modal != modalNone {
+		return
+	}
+	state.snippetMenu = snippetMenu{open: true, fromBar: true, index: index, name: state.snippets.list[index].Name, at: gfx.Point{X: event.X, Y: event.Y}}
+	canvas.Consume()
+}
+
+func (state *State) declareSnippetMenu() {
+	state.declareSnippetFolderMenu()
+	state.declareSnippetBlankMenu()
 	menu := &state.snippetMenu
 	if !menu.open {
 		return
 	}
-	if menu.index >= len(state.snippets.list) || state.modal != modalNone || state.activeSection != sectionSnippets {
+	picker := menu.fromPicker && state.modal == modalCommandPalette && state.commandPalette.snippets
+	if menu.index < 0 || menu.index >= len(state.snippets.list) || state.snippets.list[menu.index].Name != menu.name ||
+		(menu.fromPicker && !picker) || (!menu.fromPicker && state.modal != modalNone) ||
+		(!menu.fromBar && !menu.fromPicker && state.activeSection != sectionSnippets) ||
+		(menu.fromBar && (!state.terminalPage() || !state.commands.shown || !state.commandsBarAvailable())) {
 		menu.open = false
 		return
 	}
 	m := state.messages.Tools
-	icon := func(kind uint8) ui.Icon { return lucideIcons[kind] }
+	icon := func(kind uint8) gfx.Icon { return lucideIcons[kind] }
 	var rows menuRows
 	if menu.pick {
 		for i := range state.sessions {
@@ -72,50 +84,87 @@ func (state *State) paintSnippetMenu(canvas *ui.Canvas, viewport ui.Rect) {
 			rows.add(components.ContextMenuItem{ID: hitSnippetPickList.At(int(session.ID)), Label: session.Title, Icon: icon(iconTerminal), Shortcut: current})
 		}
 	} else {
-		state.snippetActionRows(&rows)
+		state.snippetActionRows(&rows, !menu.fromBar)
 	}
-	width, height := rows.size(canvas, state.contextMenuTheme())
-	bounds := state.popupAt(canvas, viewport, menu.at, width, height, 6)
-	popup := components.BeginContextMenu(canvas, state.contextMenuTheme(), bounds, components.ContextMenuOptions{
-		Layer: dialogLayer, Scope: dialogScope, DismissID: hitSnippetMenuDismiss, Viewport: viewport, Scroll: state.menuScrollFor(hitSnippetMenuDismiss),
-		RowHeight: contextMenuRow,
-	})
-	state.menuPlaced(popup.Bounds())
-	rows.paint(&popup, nil)
-	popup.End()
+	state.declareRowsMenu(&menu.open, menu.at, hitSnippetMenuDismiss, &rows, state.chooseSnippetMenu)
 }
 
-// snippetActionRows is what a snippet row's menu offers.
-func (state *State) snippetActionRows(rows *menuRows) {
+// snippetActionRows 根据来源提供操作；选择器按自身可见顺序移动，
+// 设置页沿用其筛选规则，命令栏不提供排序操作。
+func (state *State) snippetActionRows(rows *menuRows, moves bool) {
 	m := state.messages.Tools
-	icon := func(kind uint8) ui.Icon { return lucideIcons[kind] }
-	rows.add(components.ContextMenuItem{ID: hitSnippetMenuSend, Label: m.SnippetSend, Icon: icon(iconPlay)})
+	icon := func(kind uint8) gfx.Icon { return lucideIcons[kind] }
+	if !state.snippetMenu.fromPicker {
+		rows.add(components.ContextMenuItem{ID: hitSnippetMenuSend, Label: m.SnippetSend, Icon: icon(iconPlay)})
+	}
+	neighbor := state.snippetNeighbor
+	if state.snippetMenu.fromPicker {
+		neighbor = state.snippetPickerNeighbor
+	}
+	if moves {
+		rows.separate()
+		if !state.snippetMenu.fromPicker {
+			rows.add(components.ContextMenuItem{ID: hitSnippetMenuMoveGroup, Label: m.SnippetMoveToGroup, Icon: icon(iconFolderOpen)})
+		}
+		rows.add(components.ContextMenuItem{ID: hitSnippetMenuUp, Label: m.SnippetMoveUp, Icon: icon(iconArrowUp), Disabled: neighbor(state.snippetMenu.index, -1) < 0})
+		rows.add(components.ContextMenuItem{ID: hitSnippetMenuDown, Label: m.SnippetMoveDown, Icon: icon(iconChevronDown), Disabled: neighbor(state.snippetMenu.index, 1) < 0})
+	}
 	rows.separate()
-	rows.add(components.ContextMenuItem{ID: hitSnippetMenuEdit, Label: m.SnippetEdit, Icon: icon(iconPencil)})
+	if !moves || state.snippetMenu.fromPicker {
+		rows.add(components.ContextMenuItem{ID: hitSnippetMenuEdit, Label: m.SnippetEdit, Icon: icon(iconPencil)})
+	}
+	if state.snippetMenu.fromPicker {
+		rows.add(components.ContextMenuItem{ID: hitSnippetMenuCopy, Label: m.SnippetCopyContent, Icon: icon(iconCopy)})
+	}
 	rows.add(components.ContextMenuItem{ID: hitSnippetMenuDelete, Label: m.SnippetDelete, Icon: icon(iconTrash), Variant: components.ContextMenuItemDestructive})
 }
 
-// clickSnippetMenu runs a menu choice. A press anywhere else only closes the menu.
-func (state *State) clickSnippetMenu(id ui.ID) bool {
-	if !state.snippetMenu.open {
-		return false
-	}
+// chooseSnippetMenu runs a choice of the menu, which closed with it.
+func (state *State) chooseSnippetMenu(id gfx.ID) {
 	menu := state.snippetMenu
 	index := menu.index
-	state.snippetMenu.open = false
 	if id.Scope() == hitSnippetPickList {
 		if session, ok := state.sessionByIDPointer(uint32(item(id))); ok && session.term != nil {
 			state.sendSnippetPicked(index, session)
 		}
-		return true
+		return
 	}
 	switch id {
 	case hitSnippetMenuSend:
-		state.sendSnippetFromPage(index, menu.at)
+		if menu.fromBar {
+			if state.sendSnippet(index) {
+				state.returnKeyboardToTerminal()
+			}
+		} else {
+			state.sendSnippetFromPage(index, menu.at)
+		}
 	case hitSnippetMenuEdit:
-		state.openSnippetDialog(index)
+		if menu.fromPicker {
+			state.closeCommandPalette()
+		}
+		state.focusInlineSnippet(index)
+	case hitSnippetMenuCopy:
+		if index >= 0 && index < len(state.snippets.list) && state.options.SetClipboardText != nil {
+			if err := state.options.SetClipboardText(state.snippets.list[index].Command); err != nil {
+				state.showActionFailure(state.messages.Tools.SnippetCopyContent, err, state.messages.ActionFeedback.ClipboardFailed)
+			}
+		}
+	case hitSnippetMenuMoveGroup:
+		state.openSnippetMoveGroup(index)
+	case hitSnippetMenuUp:
+		if menu.fromPicker {
+			state.moveSnippetPicker(index, -1)
+		} else {
+			state.moveSnippet(index, -1)
+		}
+	case hitSnippetMenuDown:
+		if menu.fromPicker {
+			state.moveSnippetPicker(index, 1)
+		} else {
+			state.moveSnippet(index, 1)
+		}
 	case hitSnippetMenuDelete:
-		state.deleteSnippet(index)
+		state.commandPalette.returnToPicker = menu.fromPicker
+		state.openSnippetDelete(index)
 	}
-	return true
 }

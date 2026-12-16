@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 	"motty/internal/sshconfig"
 )
 
@@ -324,7 +324,7 @@ func (hash *fnvHash) text(value string) {
 }
 
 // clickSSHSync handles the controls of the setting.
-func (state *State) clickSSHSync(id ui.ID) {
+func (state *State) clickSSHSync(id gfx.ID) {
 	if leader := state.syncLeader(); leader != state {
 		leader.clickSSHSync(id)
 		state.status = leader.status
@@ -352,7 +352,7 @@ func (state *State) clickSSHSync(id ui.ID) {
 		}
 		state.syncSSHConfig(true)
 	case hitSettingsSSHSyncFile:
-		paths, err := state.options.OpenFiles(app.OpenFileOptions{Title: m.FilePickerTitle})
+		paths, err := state.options.OpenFiles(app.OpenFileOptions{Title: m.FilePickerTitle, ShowHiddenFiles: true})
 		if errors.Is(err, app.ErrCanceled) || err == nil && len(paths) == 0 {
 			return
 		}

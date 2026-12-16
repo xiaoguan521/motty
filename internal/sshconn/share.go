@@ -35,11 +35,15 @@ func (conn *Conn) Share(notify func()) (*Conn, error) {
 	status := owner.status
 	status.Version = 1
 	status.Phase = PhaseConnected
-	status.Attempt, status.Questions, status.IdentityPath, status.Skipped, status.Err = 0, nil, "", nil, nil
+	status.Attempt, status.Round, status.Exchange, status.Prompt, status.Questions, status.IdentityPath, status.Skipped, status.Err = 0, 0, 0, 0, nil, "", nil, nil
+	status.AgentErr = nil
 	child := &Conn{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		status: status, client: owner.client, owner: owner,
+		status: status, client: owner.client, owner: owner, probes: owner.probes,
 	}
+	// A borrowed tab appends its own events after the transport's history, so
+	// exporting the split still shows how the connection was made.
+	child.debugTrace = append([]string(nil), owner.debugTrace...)
 	owner.shares = append(owner.shares, child)
 	return child, nil
 }
@@ -62,7 +66,7 @@ func (conn *Conn) Shared() bool {
 func (conn *Conn) letGo() bool {
 	if conn.owner != nil {
 		conn.owner.release(conn)
-		conn.endShare(nil)
+		conn.endShare(nil, false, false)
 		return true
 	}
 	conn.mu.Lock()
@@ -99,7 +103,7 @@ func (conn *Conn) release(child *Conn) {
 
 // endShare is the end of a shared tab: closed, with the reason if it did not
 // choose to leave.
-func (conn *Conn) endShare(err error) {
+func (conn *Conn) endShare(err error, probeRefused, probeEndedConnection bool) {
 	conn.mu.Lock()
 	if conn.status.Phase == PhaseClosed {
 		conn.mu.Unlock()
@@ -108,6 +112,8 @@ func (conn *Conn) endShare(err error) {
 	conn.status.Version++
 	conn.status.Phase = PhaseClosed
 	conn.status.Err = err
+	conn.status.ProbeRefused = probeRefused
+	conn.status.ProbeRefusalEndedConnection = probeEndedConnection
 	conn.mu.Unlock()
 	conn.cancel()
 	conn.notify()
@@ -115,13 +121,13 @@ func (conn *Conn) endShare(err error) {
 }
 
 // endShares ends every tab that borrowed this connection, now that it is gone.
-func (conn *Conn) endShares(err error) {
+func (conn *Conn) endShares(err error, probeRefused, probeEndedConnection bool) {
 	conn.mu.Lock()
 	conn.terminated = true
 	shares := conn.shares
 	conn.shares = nil
 	conn.mu.Unlock()
 	for _, share := range shares {
-		share.endShare(err)
+		share.endShare(err, probeRefused, probeEndedConnection)
 	}
 }

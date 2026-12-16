@@ -3,13 +3,27 @@ package workbench
 import (
 	"context"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
+	"motty/internal/linkwatch"
 	"motty/internal/localshell"
+	"motty/internal/vault"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 )
+
+// A shared vault's stamper keeps its window alive. Forget it when the test
+// that owns the profile ends, after all its windows and subtests have closed.
+func testProfileDir(t testing.TB) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Cleanup(func() { vault.Forget(filepath.Join(dir, "vault.json")) })
+	return dir
+}
 
 // newTestState is New for a test that may open the assistant's database: the
 // state is closed when the test ends, because Windows cannot delete an open file.
@@ -19,7 +33,7 @@ func newTestState(t testing.TB, options Options) *State {
 		// Left empty, it and an empty StatePath default to the user's own Motty
 		// folder: a test would open the real config.db and stamp it with this
 		// build's format.
-		options.KnownHostsPath = filepath.Join(t.TempDir(), "known_hosts")
+		options.KnownHostsPath = filepath.Join(testProfileDir(t), "known_hosts")
 	}
 	if options.PreferredLanguages == nil {
 		// The tests read English; the machine running them may not speak it.
@@ -35,18 +49,87 @@ func newTestState(t testing.TB, options Options) *State {
 	if options.WatchSystemAppearance == nil {
 		options.WatchSystemAppearance = func(func()) func() { return func() {} }
 	}
+	if options.WatchNetworkChanges == nil {
+		// A test never polls the machine's interfaces: the path a test walks is
+		// the one it reports by hand.
+		options.WatchNetworkChanges = func(func(linkwatch.Change)) func() { return func() {} }
+	}
+	if options.SetInterfaceFont == nil {
+		// Nor may a test change the process's interface font, or read the fonts of
+		// the machine it runs on.
+		options.SetInterfaceFont = func(string, int, int) bool { return true }
+	}
+	if options.FontFamilies == nil {
+		options.FontFamilies = func() []string { return nil }
+	}
+	if options.FontWeights == nil {
+		options.FontWeights = func(string) []int { return nil }
+	}
+	if options.SetTerminalFontWeights == nil {
+		// The terminal's weights reach the same process-wide engine.
+		options.SetTerminalFontWeights = func(int, int) bool { return true }
+	}
+	if options.ClipboardText == nil {
+		// The clipboard a test reads is its own: the real one is asked on the
+		// window's main thread, which a test does not have.
+		options.ClipboardText = func() (string, error) { return "", nil }
+	}
+	if options.LockKeys == nil {
+		// So is the keyboard: the lock keys of the machine running the test are
+		// whatever the developer last left them.
+		options.LockKeys = func() gfx.LockKeys { return gfx.LockKeys{} }
+	}
+	if options.ClipboardFiles == nil {
+		// Nor does a test read the files the developer last copied.
+		options.ClipboardFiles = func() ([]string, error) { return nil, app.ErrNoFiles }
+	}
+	if options.ClipboardImagePNG == nil {
+		// Nor the picture the developer last copied.
+		options.ClipboardImagePNG = func() ([]byte, error) { return nil, app.ErrNoImage }
+	}
+	if options.SetClipboardFiles == nil {
+		// Nor may a test replace them: the real clipboard belongs to the machine
+		// running the test.
+		options.SetClipboardFiles = func([]string) error { return nil }
+	}
+	if options.Keystore == nil {
+		// Left nil, the vault's key store is the machine's own: a test binary is
+		// not the signed application, so macOS asks for the login keychain's
+		// password every time a rebuilt binary opens the vault. A test keeps its
+		// keys in memory; the ones that exercise a missing or denied store pass
+		// their own.
+		options.Keystore = &memKeys{}
+	}
+	if options.Invalidator == nil {
+		// The window's invalidator, for pages that declare a ui.Effect: the
+		// effect wakes the window when its work finishes.
+		options.Invalidator = new(app.Invalidator)
+	}
 	state := New(options)
+	previousMenuState := menuLabelState
+	menuLabelState = state
 	// The shells a Windows computer offers are whatever is installed on it, and
 	// naming WSL distributions starts wsl.exe: a test sees one shell and no
-	// distributions, the way a computer with only a default shell would.
+	// distributions, the way a computer with only a default shell would. On a
+	// Unix test binary the Windows executable cannot run, so the fixture leaves
+	// detection to the platform default.
 	state.localShellMenu.discover = func() []localshell.Choice {
+		if runtime.GOOS != "windows" {
+			return nil
+		}
 		return []localshell.Choice{{Name: "CMD", Path: `C:\Windows\System32\cmd.exe`, Default: true}}
 	}
 	state.localShellMenu.discoverWSL = func(context.Context) []localshell.Choice { return nil }
 	// A test never waits for the automatic check; the ones that exercise it set
 	// these back to something short.
 	state.update.firstDelay, state.update.every = time.Hour, time.Hour
-	t.Cleanup(state.Close)
+	t.Cleanup(func() {
+		state.Close()
+		menuLabelState = previousMenuState
+		eventCanvasesMu.Lock()
+		delete(eventCanvases, state)
+		eventCanvasesMu.Unlock()
+	})
 	return state
 }
 
@@ -54,20 +137,25 @@ func newTestState(t testing.TB, options Options) *State {
 // A real window has one; a test that calls state.Pointer directly has none, so the
 // helper makes it. It lives in the test, not in State: production code never holds
 // a canvas.
-var eventCanvases = map[*State]*ui.Canvas{}
+var eventCanvases = map[*State]*gfx.Canvas{}
+var eventCanvasesMu sync.Mutex
 
 // pointer sends a pointer event the way a window does: to the state's Pointer
 // first and, if nothing there took it, to the controls that declared themselves
 // to it while painting (the event pass). The state is painted once before its first
 // event so that the controls have declared what they listen to.
-func pointer(state *State, event ui.PointerEvent) ui.EventResult {
-	if event.Viewport == (ui.Size{}) {
-		event.Viewport = ui.Size{Width: 1400, Height: 900}
+func pointer(state *State, event gfx.PointerEvent) gfx.EventResult {
+	if event.Viewport == (gfx.Size{}) {
+		event.Viewport = gfx.Size{Width: 1400, Height: 900}
 	}
+	eventCanvasesMu.Lock()
 	canvas, seen := eventCanvases[state]
 	if !seen {
-		canvas = &ui.Canvas{}
+		canvas = &gfx.Canvas{}
 		eventCanvases[state] = canvas
+	}
+	eventCanvasesMu.Unlock()
+	if !seen {
 		canvas.BeginFrame()
 		state.Paint(canvas, event.Viewport)
 		canvas.EndFrame()

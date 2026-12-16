@@ -47,7 +47,7 @@ func ReserveLogin(kind, path string) (func(), error) {
 	if canonical, err := filepath.EvalSymlinks(program); err == nil {
 		program = canonical
 	}
-	key := jsonString([]string{kind, program, jsonString(c.args), os.Getenv("HOME"), os.Getenv("CODEX_HOME"), os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("XDG_CONFIG_HOME"), os.Getenv("XDG_DATA_HOME")})
+	key := jsonString([]string{kind, program, jsonString(c.args), os.Getenv("HOME"), os.Getenv("CODEX_HOME"), os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("QODER_CONFIG_DIR"), os.Getenv("XDG_CONFIG_HOME"), os.Getenv("XDG_DATA_HOME")})
 	loginReservations.Lock()
 	defer loginReservations.Unlock()
 	if loginReservations.active[key] {
@@ -66,7 +66,7 @@ func LoginCommand(kind, path string, device bool) (AuthCommand, error) {
 		return AuthCommand{}, err
 	}
 	args := []string{"auth", "login"}
-	if kind == store.KindCodexCLI {
+	if kind == store.KindCodexCLI || kind == store.KindQoderCLI || kind == store.KindCursorCLI {
 		args = []string{"login"}
 	}
 	if device {
@@ -74,6 +74,12 @@ func LoginCommand(kind, path string, device bool) (AuthCommand, error) {
 			return AuthCommand{}, errors.New("cli: unsupported_auth")
 		}
 		args = append(args, "--device-auth")
+	}
+	if kind == store.KindPiCLI {
+		// Pi's `auth login` requires a provider on the command line, and its own
+		// interface is where a provider is chosen. Starting Pi opens that UI, so
+		// the embedded terminal can run /login.
+		args = nil
 	}
 	return AuthCommand{Program: c.program, Args: append(c.args, args...)}, nil
 }
@@ -90,8 +96,25 @@ func CheckAuth(parent context.Context, kind, path string) (AuthState, error) {
 		c.args = append(c.args, "auth", "status", "--json")
 	case store.KindCodexCLI:
 		c.args = append(c.args, "login", "status")
+	case store.KindQoderCLI:
+		c.args = append(c.args, "status", "-o", "json")
+	case store.KindCursorCLI:
+		// Read the user's real login: status only inspects credentials and runs
+		// no tools, so it needs no private runtime.
+		c.args = append(c.args, "status", "--format", "json")
 	case store.KindOpenCodeCLI:
-		// An auth-list entry is not proof that the selected provider is usable.
+		if err := probe(ctx, kind, &c); err != nil {
+			return AuthUnknown, err
+		}
+		if c.flavor != openCodeV2 {
+			return AuthUnknown, nil
+		}
+		c.args = append(c.args, "--standalone", "auth", "list", "--format", "json")
+		c.env = append(c.env, "OPENCODE_CONFIG_CONTENT={}", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
+			"OPENCODE_DISABLE_CLAUDE_CODE=1", "OPENCODE_DISABLE_AUTOUPDATE=1")
+	case store.KindPiCLI:
+		// Pi checks credentials for a named provider, and this provider entry
+		// selects only "default", so there is no account state to report.
 		return AuthUnknown, nil
 	default:
 		return AuthUnknown, errors.New("cli: unsupported_provider")
@@ -109,6 +132,12 @@ func CheckAuth(parent context.Context, kind, path string) (AuthState, error) {
 }
 
 func classifyAuth(kind string, stdout, stderr []byte, failed bool) AuthState {
+	if kind == store.KindOpenCodeCLI {
+		if failed {
+			return AuthUnknown
+		}
+		return classifyOpenCodeAuth(stdout)
+	}
 	if kind == store.KindClaudeCLI {
 		var status struct {
 			LoggedIn *bool `json:"loggedIn"`
@@ -131,5 +160,52 @@ func classifyAuth(kind string, stdout, stderr []byte, failed bool) AuthState {
 			return AuthConfigured
 		}
 	}
+	if kind == store.KindQoderCLI {
+		var status struct {
+			LoggedIn *bool `json:"logged_in"`
+		}
+		if json.Unmarshal(stdout, &status) == nil && status.LoggedIn != nil {
+			if *status.LoggedIn && !failed {
+				return AuthConfigured
+			}
+			if !*status.LoggedIn {
+				return AuthSignedOut
+			}
+		}
+	}
+	if kind == store.KindCursorCLI {
+		var status struct {
+			Authenticated *bool  `json:"isAuthenticated"`
+			Status        string `json:"status"`
+		}
+		if json.Unmarshal(stdout, &status) == nil {
+			if status.Authenticated != nil {
+				if *status.Authenticated && !failed {
+					return AuthConfigured
+				}
+				if !*status.Authenticated {
+					return AuthSignedOut
+				}
+			}
+			if strings.EqualFold(status.Status, "authenticated") && !failed {
+				return AuthConfigured
+			}
+		}
+	}
 	return AuthUnknown
+}
+
+func classifyOpenCodeAuth(raw []byte) AuthState {
+	var integrations []struct {
+		Connections []json.RawMessage `json:"connections"`
+	}
+	if json.Unmarshal(raw, &integrations) != nil {
+		return AuthUnknown
+	}
+	for _, integration := range integrations {
+		if len(integration.Connections) > 0 {
+			return AuthConfigured
+		}
+	}
+	return AuthSignedOut
 }

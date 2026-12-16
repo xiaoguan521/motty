@@ -2,8 +2,62 @@ package completion
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+// TestBuiltinMatchesItsSourceManifest checks the embedded snapshot against the
+// manifest the generator writes beside it. The catalog ships with the app now,
+// so a release that regenerates one without the other must fail here rather
+// than ship data that disagrees with its own provenance.
+func TestBuiltinMatchesItsSourceManifest(t *testing.T) {
+	manifest, err := os.ReadFile("data/SOURCE.txt")
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	fields := make(map[string]string)
+	for _, line := range strings.Split(string(manifest), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\r"), ": ")
+		if ok {
+			fields[key] = value
+		}
+	}
+	catalog, err := Builtin()
+	if err != nil {
+		t.Fatalf("Builtin: %v", err)
+	}
+	for key, got := range map[string]string{
+		"release": catalog.Release,
+		"commit":  catalog.Commit,
+		"license": catalog.License,
+	} {
+		if fields[key] != got {
+			t.Fatalf("%s = %q, manifest says %q", key, got, fields[key])
+		}
+	}
+	for key, got := range map[string]int{
+		"roots":  catalog.RootCount(),
+		"nodes":  catalog.NodeCount(),
+		"flags":  catalog.FlagCount(),
+		"values": catalog.ValueCount(),
+	} {
+		want, err := strconv.Atoi(fields[key])
+		if err != nil {
+			t.Fatalf("manifest %s = %q: %v", key, fields[key], err)
+		}
+		if got != want {
+			t.Fatalf("%s = %d, manifest says %d", key, got, want)
+		}
+	}
+	sum := sha256.Sum256(BuiltinBytes())
+	if want := hex.EncodeToString(sum[:]); fields["snapshot-sha256"] != want {
+		t.Fatalf("snapshot sha256 = %s, manifest says %s", want, fields["snapshot-sha256"])
+	}
+}
 
 func TestBuiltinSnapshot(t *testing.T) {
 	catalog, err := Builtin()
@@ -63,5 +117,41 @@ func TestBuiltinCompletion(t *testing.T) {
 	result = Complete(catalog, "docker cont")
 	if !hasCandidate(result, "container") {
 		t.Fatalf("docker cont = %v", candidateTexts(result))
+	}
+
+	// docker compose is a CLI plugin: carapace finds it at runtime, so the
+	// snapshot keeps it as the separate docker-compose root. The catalog
+	// bridges the two and both spellings must complete the same CLI.
+	result = Complete(catalog, "docker comp")
+	if !hasCandidate(result, "compose") {
+		t.Fatalf("docker comp = %v", candidateTexts(result))
+	}
+	for _, line := range []string{"docker compose ", "docker-compose "} {
+		result = Complete(catalog, line)
+		for _, want := range []string{"up", "down", "ps"} {
+			if !hasCandidate(result, want) {
+				t.Fatalf("%s lacks %q in %v", line, want, candidateTexts(result))
+			}
+		}
+	}
+}
+
+func TestBuiltinWrappedCommand(t *testing.T) {
+	catalog, err := Builtin()
+	if err != nil {
+		t.Fatalf("Builtin: %v", err)
+	}
+	// sudo runs the rest of the line as a command (#1248): the shipped catalog
+	// must answer with the wrapped command's own syntax, including after
+	// sudo's options and separator.
+	for _, line := range []string{"sudo chown ", "sudo -u root chown ", "sudo -- chown "} {
+		result := Complete(catalog, line)
+		if result.Suppressed || !hasCandidate(result, "--recursive") {
+			t.Fatalf("%s lacks --recursive: suppressed=%v candidates=%v", line, result.Suppressed, candidateTexts(result))
+		}
+	}
+	result := Complete(catalog, "sudo chown --r")
+	if !hasCandidate(result, "--recursive") {
+		t.Fatalf("sudo chown --r = %v", candidateTexts(result))
 	}
 }

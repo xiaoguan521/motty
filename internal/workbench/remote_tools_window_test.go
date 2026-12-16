@@ -1,20 +1,22 @@
 package workbench
 
 import (
-	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
-	"motty/internal/i18n"
-	"motty/internal/sshconn"
-	layoutcore "motty/internal/workspace"
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/headless"
 )
 
-type remoteWindowHost struct{ windows []*remoteNativeWindow }
+type remoteWindowHost struct {
+	windows []*remoteNativeWindow
+	mu      sync.Mutex
+	posted  []func()
+}
 type remoteNativeWindow struct {
 	config app.Config
 	closed func()
@@ -33,10 +35,10 @@ func (w *remoteNativeWindow) Close() {
 }
 func (w *remoteNativeWindow) Hide() {}
 func (w *remoteNativeWindow) Show() { w.shows++ }
-func (w *remoteNativeWindow) Frame() (ui.Rect, bool) {
-	return ui.Rect{Width: float32(w.config.Width), Height: float32(w.config.Height)}, true
+func (w *remoteNativeWindow) Frame() (gfx.Rect, bool) {
+	return gfx.Rect{Width: float32(w.config.Width), Height: float32(w.config.Height)}, true
 }
-func (h *remoteWindowHost) OpenWindow(config app.Config, _ *ui.Canvas, closed func()) (app.WindowControl, error) {
+func (h *remoteWindowHost) OpenWindow(config app.Config, _ *gfx.Canvas, closed func()) (app.WindowControl, error) {
 	w := &remoteNativeWindow{config: config, closed: closed}
 	h.windows = append(h.windows, w)
 	return w, nil
@@ -45,6 +47,7 @@ func (h *remoteWindowHost) AddStatusItem(app.StatusItemConfig) (app.StatusItemCo
 	return nil, errors.New("not used")
 }
 func (h *remoteWindowHost) SetDockBadge(string) {}
+func (h *remoteWindowHost) SetProgress(float32) {}
 
 func (h *remoteWindowHost) Quit() {
 	for _, w := range h.windows {
@@ -55,6 +58,7 @@ func (h *remoteWindowHost) until(t *testing.T, done func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
+		h.drain()
 		for _, w := range h.windows {
 			if !w.done && w.config.OnWake != nil {
 				w.config.OnWake()
@@ -66,6 +70,13 @@ func (h *remoteWindowHost) until(t *testing.T, done func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("remote window operation did not settle")
+}
+
+// useTestApplication gives state the application's windows and its delivery, as
+// main does: a window state opens posts its work back through that delivery.
+func useTestApplication(state *State, application *app.Application) {
+	state.options.OpenContentWindow = application.OpenContentWindow
+	state.options.Post = func(fn func()) { application.Delivery().Post(fn) }
 }
 
 func withRemoteWindowApplication(t *testing.T, run func(*app.Application, *remoteWindowHost)) {
@@ -81,141 +92,241 @@ func withRemoteWindowApplication(t *testing.T, run func(*app.Application, *remot
 	}
 }
 
-func TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer(t *testing.T) {
-	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
-		state, world, fake, shell := liveSession(t)
-		server := &remoteServer{}
-		fake.mu.Lock()
-		fake.runCommand = server.run
-		fake.mu.Unlock()
-		state.options.OpenContentWindow = application.OpenContentWindow
-		source := state.activeSessionID
-		state.Click(hitRemoteToolsOpen)
-		if state.modal != modalNone || len(state.remoteWindows) != 1 || len(host.windows) != 1 {
-			t.Fatal("opening native tools blocked the workbench or failed to create a window")
-		}
-		w := state.remoteWindows[0]
-		if config := host.windows[0].config; config.MinWidth != remoteToolsMinWidth || config.MinHeight != remoteToolsMinHeight {
-			t.Fatalf("remote tools window lost its native size limits: %+v", config)
-		}
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		if len(w.ui.remote.rows) != 3 || !strings.Contains(host.windows[0].config.Title, state.sessions[0].Address) {
-			t.Fatal("native window lost source data or identity")
-		}
-		state.Click(hitRemoteToolsOpen)
-		if len(host.windows) != 1 || host.windows[0].shows != 1 {
-			t.Fatal("same session opened a duplicate native window")
-		}
-		other := liveTab(t, state, world, 1)
-		otherServer := &remoteServer{}
-		other.mu.Lock()
-		other.runCommand = otherServer.run
-		other.mu.Unlock()
-		state.Click(hitRemoteToolsOpen)
-		if len(host.windows) != 2 || state.modal != modalNone {
-			t.Fatal("different session did not get an independent non-modal window")
-		}
-		// Destructive confirmation belongs to the utility, while the main
-		// window can still accept ordinary terminal input in its other tab.
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.click(hitRemoteRowList.At(0))
-		w.click(hitRemoteKill)
-		if w.ui.modal != modalForm || state.modal != modalNone {
-			t.Fatal("confirmation escaped into the workbench")
-		}
-		if result := key(state, len(state.sessions)-1, ui.KeyEvent{Text: "echo free\r"}); !result.Handled {
-			t.Fatal("main terminal was blocked by native confirmation")
-		}
-		w.click(hitFormSubmit)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		if server.ran("kill -KILL 2211") != 1 || otherServer.ran("kill") != 0 {
-			t.Fatal("confirmation operated on the selected main tab instead of the captured server")
-		}
-		w.click(hitRemoteTabImages)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.click(hitRemotePull)
-		input := host.windows[0].config.TextInput(app.TextInputContext{ID: hitFormFieldList.At(0)})
-		if input == nil || input.Editor == nil {
-			t.Fatal("native image form has no platform text input")
-		}
-		input.Editor.Insert("alpine:latest")
-		w.key(ui.KeyEvent{Key: ui.KeyEnter, Target: hitFormFieldList.At(0)})
-		shell.mu.Lock()
-		actual := string(shell.input)
-		shell.mu.Unlock()
-		if !strings.Contains(actual, "docker pull alpine:latest\r") || state.activeSessionID != source || w.ui.modal != modalRemoteTools || w.closed {
-			t.Fatalf("pull did not target original terminal and keep tools open: %q", actual)
-		}
-		state.Paint(&ui.Canvas{}, ui.Size{Width: 1400, Height: 900})
-		openHostInSplit(t, state, state.hosts[1].ID, layoutcore.Horizontal)
-		peer := world.conns[len(world.conns)-1]
-		peer.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
-		state.Wake()
-		peerShell := peer.shell(t)
-		peerShell.say("\x1b[0m")
-		state.Wake()
-		state.broadcast = state.deck.ActiveWorkspace()
-		w.click(hitRemoteTabContainers)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.click(hitRemoteRowList.At(0))
-		w.click(hitRemoteLogs)
-		if !strings.Contains(shell.typed(), "docker logs") || strings.Contains(peerShell.typed(), "docker logs") {
-			t.Fatal("tool command was broadcast into another pane")
-		}
-		w.close()
-		fake.mu.Lock()
-		canceled := fake.canceled
-		fake.mu.Unlock()
-		if canceled != 0 || !host.windows[0].done {
-			t.Fatal("closing tools disconnected SSH or left native window alive")
-		}
-	})
+// rectContains reports whether inner lies within outer.
+func rectContains(outer, inner gfx.Rect) bool {
+	return outer.X <= inner.X && outer.Y <= inner.Y &&
+		outer.X+outer.Width >= inner.X+inner.Width &&
+		outer.Y+outer.Height >= inner.Y+inner.Height
 }
 
-func TestRemoteNativeWindowCloseCancelsWorkAndRejectsLateResults(t *testing.T) {
+// clickRemoteTabChoice clicks one of the remote tools window's tabs by label.
+// The tab switch is a page Choice, so the click is applied in its event pass.
+func clickRemoteTabChoice(t *testing.T, w *remoteToolsWindow, label string) {
+	t.Helper()
+	size := gfx.Size{Width: 1100, Height: 780}
+	var canvas gfx.Canvas
+	w.paint(&canvas, size)
+	hit, ok := settingsChoiceIn(&canvas, label)
+	if !ok {
+		t.Fatalf("no remote tab labeled %q", label)
+	}
+	canvas.BeginEventPass(hit.ID, gfx.ClickInfo{})
+	w.paint(&canvas, size)
+	canvas.EndEventPass()
+}
+
+// hitByLabel finds a page control by its accessible label and role.
+func hitByLabelRole(canvas *gfx.Canvas, label string, role gfx.Role) (gfx.Hit, bool) {
+	for _, hit := range canvas.Hits() {
+		if hit.Label == label && hit.Role == role && !hit.Block {
+			return hit, true
+		}
+	}
+	return gfx.Hit{}, false
+}
+
+// hitByLabelPrefix finds a page control whose accessible label starts with
+// prefix: the auto-refresh control names itself with its current interval.
+func hitByLabelPrefix(canvas *gfx.Canvas, prefix string, role gfx.Role) (gfx.Hit, bool) {
+	for _, hit := range canvas.Hits() {
+		if strings.HasPrefix(hit.Label, prefix) && hit.Role == role && !hit.Block {
+			return hit, true
+		}
+	}
+	return gfx.Hit{}, false
+}
+
+// hitByLabelAny finds a page hit by label whatever its role.
+func hitByLabelAny(canvas *gfx.Canvas, label string) (gfx.Hit, bool) {
+	for _, hit := range canvas.Hits() {
+		if hit.Label == label && !hit.Block {
+			return hit, true
+		}
+	}
+	return gfx.Hit{}, false
+}
+
+// hitByLabelRoleLast finds the last page control with label and role: a dialog
+// button painted over the page's own.
+func hitByLabelRoleLast(canvas *gfx.Canvas, label string, role gfx.Role) (gfx.Hit, bool) {
+	for i := len(canvas.Hits()) - 1; i >= 0; i-- {
+		hit := canvas.Hits()[i]
+		if hit.Label == label && hit.Role == role && !hit.Block {
+			return hit, true
+		}
+	}
+	return gfx.Hit{}, false
+}
+
+// dualLabelHit finds a page control by label in the last frame of a native
+// window.
+func dualLabelHit(t *testing.T, view *headless.Session, label string, role gfx.Role) gfx.Hit {
+	t.Helper()
+	for _, hit := range view.Snapshot().Hits {
+		if hit.Label == label && hit.Role == role && !hit.Block {
+			return hit
+		}
+	}
+	for _, hit := range view.Snapshot().Hits {
+		if strings.HasPrefix(hit.Label, label) && hit.Role == role && !hit.Block {
+			return hit
+		}
+	}
+	t.Fatalf("missing %v %q", role, label)
+	return gfx.Hit{}
+}
+
+// clickPageControl delivers a click on a page control in the event pass and
+// runs its deferred action, as the window runtime does.
+func clickPageControl(t *testing.T, w *remoteToolsWindow, canvas *gfx.Canvas, label string, role gfx.Role, size gfx.Size) {
+	t.Helper()
+	hit, ok := hitByLabelRoleLast(canvas, label, role)
+	if !ok {
+		t.Fatalf("no page control labeled %q", label)
+	}
+	canvas.BeginEventPass(hit.ID, gfx.ClickInfo{})
+	w.paint(canvas, size)
+	canvas.EndEventPass()
+	canvas.RunAfterPaint()
+}
+
+// pointerPageControl delivers a pointer event to the page's control handlers.
+func pointerPageControl(w *remoteToolsWindow, event gfx.PointerEvent) {
+	w.config().OnPointer(event)
+}
+
+// remoteWindowListHit is the window's process/object List as painted at size.
+func remoteWindowListHit(t *testing.T, w *remoteToolsWindow, size gfx.Size) gfx.Hit {
+	t.Helper()
+	var canvas gfx.Canvas
+	w.paint(&canvas, size)
+	hit, ok := hitByLabelRole(&canvas, w.ui.remoteTabLabel(w.ui.remote.tab), gfx.RoleListBox)
+	if !ok {
+		t.Fatalf("no table list labeled %q", w.ui.remoteTabLabel(w.ui.remote.tab))
+	}
+	return hit
+}
+
+// nativeWindowDriver runs a tools window's config in the app runtime, which is
+// where hit testing, the press, and the click pass live. The paint helpers above
+// deliver a click to a control by its identity, so they cannot see a base
+// pointer handler swallow the press a page control needs.
+func nativeWindowDriver(t *testing.T, config app.Config) *app.Driver {
+	t.Helper()
+	driver, err := app.NewDriver(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(driver.Close)
+	return driver
+}
+
+// driverHit finds the page control a label and role name in the driver's frame.
+func driverHit(t *testing.T, driver *app.Driver, label string, role gfx.Role) gfx.Hit {
+	t.Helper()
+	for _, hit := range driver.Snapshot().Hits {
+		if hit.Label == label && hit.Role == role && !hit.Block {
+			return hit
+		}
+	}
+	t.Fatalf("missing %v %q", role, label)
+	return gfx.Hit{}
+}
+
+// driverHitPrefix finds the page control whose label starts with prefix.
+func driverHitPrefix(t *testing.T, driver *app.Driver, prefix string, role gfx.Role) gfx.Hit {
+	t.Helper()
+	for _, hit := range driver.Snapshot().Hits {
+		if strings.HasPrefix(hit.Label, prefix) && hit.Role == role && !hit.Block {
+			return hit
+		}
+	}
+	t.Fatalf("missing %v with prefix %q", role, prefix)
+	return gfx.Hit{}
+}
+
+// driverClick clicks the center of a hit, as the pointer would.
+func driverClick(t *testing.T, driver *app.Driver, hit gfx.Hit) {
+	t.Helper()
+	if err := driver.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Post queues the work for the test's goroutine, as the application runs it on
+// the loop after the handler that asked for it: work run at once, from the
+// goroutine that built it, can land before that handler has returned.
+func (h *remoteWindowHost) Post(fn func()) {
+	if fn != nil {
+		h.mu.Lock()
+		h.posted = append(h.posted, fn)
+		h.mu.Unlock()
+	}
+}
+
+func (h *remoteWindowHost) drain() {
+	for {
+		h.mu.Lock()
+		if len(h.posted) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		fn := h.posted[0]
+		h.posted = h.posted[1:]
+		h.mu.Unlock()
+		fn()
+	}
+}
+
+// A reading that finishes asks the tools window for a frame. The application's
+// delivery runs the update without waking any window, so without that the
+// finished list stayed behind "Reading from the server" until the next pointer
+// move or key.
+func TestARemoteToolsWindowRepaintsWhenItsReadingFinishes(t *testing.T) {
 	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
 		state, _, fake, _ := liveSession(t)
-		started, stopped := make(chan struct{}), make(chan struct{})
-		fake.mu.Lock()
-		fake.runCommand = func(ctx context.Context, _ string, _ int) ([]byte, error) {
-			close(started)
-			<-ctx.Done()
-			close(stopped)
-			return []byte(processFixture), nil
+		server := &remoteServer{}
+		fake.runCommand = server.run
+		useTestApplication(state, application)
+		source, _ := state.sessionByIDPointer(state.activeSessionID)
+		state.openRemoteToolsWindowTab(source, remoteContainers, true)
+		if len(state.remoteWindows) != 1 {
+			t.Fatal("tools window did not open")
 		}
-		fake.mu.Unlock()
-		state.options.OpenContentWindow = application.OpenContentWindow
-		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
-		select {
-		case <-started:
-		case <-time.After(3 * time.Second):
-			t.Fatal("remote listing did not start")
+		var mu sync.Mutex
+		frames := 0
+		w.invalidate = func() {
+			mu.Lock()
+			frames++
+			mu.Unlock()
 		}
-		host.windows[0].Close() // native title-bar close, not an in-app action
-		select {
-		case <-stopped:
-		case <-time.After(3 * time.Second):
-			t.Fatal("closing native tools left the remote request running")
+		asked := func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return frames
 		}
-		if !w.closed || len(state.remoteWindows) != 0 || w.window.Post(func() { t.Error("late update ran") }) {
-			t.Fatal("closed utility retained state or accepted a late update")
+		host.until(t, func() bool { return !w.ui.remote.loading })
+		if asked() == 0 || len(w.ui.remote.containers) == 0 {
+			t.Fatalf("the finished container list asked for %d frames (%d containers)", asked(), len(w.ui.remote.containers))
 		}
-		fake.mu.Lock()
-		fake.runCommand = (&remoteServer{}).run
-		fake.mu.Unlock()
-		state.Click(hitRemoteToolsOpen)
-		state.closeSession(state.activeSessionID)
-		if !host.windows[1].done || len(state.remoteWindows) != 0 {
-			t.Fatal("closing the source left an orphan tool window")
+		before := asked()
+		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabNetworks)
+		host.until(t, func() bool { return !w.ui.remote.loading })
+		if asked() == before {
+			t.Fatal("the finished network list asked for no frame")
 		}
 	})
 }
 
-func TestRemoteNativeWindowContainerShellUsesItsOriginalConnection(t *testing.T) {
+// A container shell opened from the tools window says which container it is
+// in, under its terminal, and an exit from the shell goes back to the window it
+// came from rather than leaving the user at the terminal behind it.
+func TestAContainerShellNamesItsContainerAndGoesBackToTheToolsOnExit(t *testing.T) {
 	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
 		world, options := newSharingWorld(t)
 		options.OpenContentWindow = application.OpenContentWindow
+		options.Post = func(fn func()) { application.Delivery().Post(fn) }
 		state := newTestState(t, options)
 		original := world.connectFirst(t, state)
 		source, _ := state.sessionByIDPointer(state.activeSessionID)
@@ -226,127 +337,149 @@ func TestRemoteNativeWindowContainerShellUsesItsOriginalConnection(t *testing.T)
 		original.mu.Unlock()
 		state.openRemoteTools(source)
 		w := state.remoteWindows[0]
-		w.click(hitRemoteTabContainers)
+		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabContainers)
 		host.until(t, func() bool { return !w.ui.remote.loading })
-		state.activeSessionID = 0
-		w.click(hitRemoteRowList.At(0))
-		w.click(hitRemoteShell)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		if w.ui.remote.failed || len(world.conns) != 1 || len(world.shared) != 1 || len(state.sessions) != 2 || state.modal != modalNone || w.closed {
-			t.Fatal("container shell lost its original SSH connection or closed tools", w.ui.remote.status)
+		state.containerShellMode = containerShellBash
+		selectRemoteToolsWindowRow(w, 0)
+		name := w.ui.remote.containers[0].Name
+		w.act(hitRemoteShell)
+		host.until(t, func() bool { return !w.ui.remote.loading && len(state.sessions) == 2 })
+		if w.ui.remote.status != "" {
+			t.Fatalf("the tools window still says %q after the shell opened", w.ui.remote.status)
 		}
-		if len(world.shared[0].configs) != 1 || !strings.HasPrefix(world.shared[0].configs[0].Command, "docker exec -it 0f1e2d3c4b5a") {
-			t.Fatal("container shell was not started in the new tab")
+		shell := &state.sessions[1]
+		if shell.containerName != name || shell.containerTools != w {
+			t.Fatalf("container tab name = %q, from the tools window: %v", shell.containerName, shell.containerTools == w)
 		}
-		state.Close()
-		if !w.closed || !host.windows[0].done {
-			t.Fatal("closing the workbench left its utility window alive")
+		if chrome, _ := state.terminalChromeForSession(shell.ID); chrome.bottom != containerBarHeight {
+			t.Fatalf("container tab keeps %v under its terminal, want the container strip", chrome.bottom)
+		}
+		if chrome, _ := state.terminalChromeForSession(source.ID); chrome.bottom != 0 {
+			t.Fatal("the host's own terminal shows a container strip")
+		}
+		// The strip takes its height from the terminal, so the grid and the PTY
+		// it sizes lose those rows rather than drawing under it.
+		shellChrome, _ := state.terminalChromeForSession(shell.ID)
+		hostChrome, _ := state.terminalChromeForSession(source.ID)
+		bounds, pad := gfx.Rect{Width: 800, Height: 600}, padNormal.padding()
+		withStrip := terminalPaneGeometry(bounds, 8, 16, shellChrome, pad)
+		without := terminalPaneGeometry(bounds, 8, 16, hostChrome, pad)
+		if withStrip.area.Height != without.area.Height-containerBarHeight {
+			t.Fatalf("the container tab's grid is %v high, want %v less than the host's %v", withStrip.area.Height, containerBarHeight, without.area.Height)
+		}
+		if withStrip.area.Y+withStrip.area.Height > bounds.Height-containerBarHeight {
+			t.Fatal("the container tab's grid runs under its strip")
+		}
+		if wantRows := max(int((bounds.Height-containerBarHeight-pad.top-pad.bottom)/16), minTerminalRows) - shellChrome.bottomRows; withStrip.rows != wantRows || withStrip.rows >= without.rows {
+			t.Fatalf("the container tab has %d rows, want %d, fewer than the host's %d", withStrip.rows, wantRows, without.rows)
+		}
+		if state.activeSessionID != shell.ID {
+			t.Fatal("the container shell did not open in front")
+		}
+		shows := host.windows[0].shows
+		state.closeEndedSession(shell.ID)
+		if len(state.sessions) != 1 {
+			t.Fatal("the ended container tab did not close")
+		}
+		if host.windows[0].shows != shows+1 {
+			t.Fatal("an exit from the container shell did not bring the tools window back")
 		}
 	})
 }
 
-func TestRemoteNativeWindowFollowsItsSessionBetweenWorkbenchWindows(t *testing.T) {
+// A container shell that ends in a tab the user has left, with another tab in
+// front, closes without bringing its tools window, or the application, up.
+func TestAContainerShellEndingBehindAnotherTabLeavesTheToolsWindowAlone(t *testing.T) {
 	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
-		pair := newTwoWindows(t)
-		fake := liveTab(t, pair.first, pair.firstW, 0)
-		liveTab(t, pair.second, pair.secondW, 1) // consumes the old session ID in destination
+		world, options := newSharingWorld(t)
+		options.OpenContentWindow = application.OpenContentWindow
+		options.Post = func(fn func()) { application.Delivery().Post(fn) }
+		state := newTestState(t, options)
+		original := world.connectFirst(t, state)
+		source, _ := state.sessionByIDPointer(state.activeSessionID)
+		source.term.live = true
 		server := &remoteServer{}
-		fake.mu.Lock()
-		fake.runCommand = server.run
-		fake.mu.Unlock()
-		pair.first.options.OpenContentWindow = application.OpenContentWindow
-		pair.second.options.OpenContentWindow = application.OpenContentWindow
-		pair.first.Click(hitRemoteToolsOpen)
-		w := pair.first.remoteWindows[0]
+		original.mu.Lock()
+		original.runCommand = server.run
+		original.mu.Unlock()
+		state.openRemoteTools(source)
+		w := state.remoteWindows[0]
+		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabContainers)
 		host.until(t, func() bool { return !w.ui.remote.loading })
-		payload, ok := pair.first.detachWorkspace(pair.first.deck.ActiveWorkspace())
-		if !ok || !pair.second.attachPayload(payload, tabDrop{kind: dropReorder}) {
-			t.Fatal("session did not move")
+		state.containerShellMode = containerShellBash
+		selectRemoteToolsWindowRow(w, 0)
+		w.act(hitRemoteShell)
+		host.until(t, func() bool { return !w.ui.remote.loading && len(state.sessions) == 2 })
+		shell := &state.sessions[1]
+		shellID, sourceID := shell.ID, source.ID
+		if shell.containerTools != w {
+			t.Fatal("the container shell does not know its tools window")
 		}
-		pair.first.Close()
-		if w.closed {
-			t.Fatal("old workbench closed a utility now owned by another window")
+		if !state.ActivatePane(sourceID) || state.activeSessionID != sourceID {
+			t.Fatal("the host's terminal did not come to the front")
 		}
-		pair.second.Click(hitRemoteToolsOpen)
-		if w.owner != pair.second || len(host.windows) != 1 || host.windows[0].shows != 1 {
-			t.Fatal("moving a session detached or duplicated its utility window")
+		shows := host.windows[0].shows
+		state.closeEndedSession(shellID)
+		if len(state.sessions) != 1 {
+			t.Fatal("the ended container tab did not close")
 		}
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.click(hitRemoteRowList.At(0))
-		w.click(hitRemoteNiceLower)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		if server.ran("renice 10 -p 2211") != 1 {
-			t.Fatal("moved source lost its tool actions")
-		}
-		fake.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseFailed })
-		pair.second.Wake()
-		if !w.closed || !host.windows[0].done {
-			t.Fatal("disconnected source left its tool window alive")
+		if host.windows[0].shows != shows {
+			t.Fatal("a container shell ending behind another tab brought the tools window up")
 		}
 	})
 }
 
-func TestRemoteNativeWindowReopenAndRestoreReadTheHostAgain(t *testing.T) {
+// A container shell that ends in front while the user is in another
+// application closes without bringing its tools window, or the application,
+// forward over what the user is doing.
+func TestAContainerShellEndingWhileTheAppIsInTheBackgroundLeavesTheToolsWindowAlone(t *testing.T) {
 	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
-		state, _, fake, _ := liveSession(t)
-		server := &remoteServer{containers: containerFixture}
-		fake.mu.Lock()
-		fake.runCommand = server.run
-		fake.mu.Unlock()
-		state.options.OpenContentWindow = application.OpenContentWindow
-		state.Click(hitRemoteToolsOpen)
+		world, options := newSharingWorld(t)
+		options.OpenContentWindow = application.OpenContentWindow
+		options.Post = func(fn func()) { application.Delivery().Post(fn) }
+		state := newTestState(t, options)
+		original := world.connectFirst(t, state)
+		source, _ := state.sessionByIDPointer(state.activeSessionID)
+		source.term.live = true
+		server := &remoteServer{}
+		original.mu.Lock()
+		original.runCommand = server.run
+		original.mu.Unlock()
+		state.openRemoteTools(source)
 		w := state.remoteWindows[0]
+		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabContainers)
 		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.click(hitRemoteTabContainers)
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		if len(w.ui.remote.rows) != 2 {
-			t.Fatalf("initial rows = %d", len(w.ui.remote.rows))
+		state.containerShellMode = containerShellBash
+		selectRemoteToolsWindowRow(w, 0)
+		w.act(hitRemoteShell)
+		host.until(t, func() bool { return !w.ui.remote.loading && len(state.sessions) == 2 })
+		shellID := state.sessions[1].ID
+		if state.activeSessionID != shellID {
+			t.Fatal("the container shell did not open in front")
 		}
-
-		// A container created after the snapshot must not look deleted forever:
-		// asking for the tools again reads the host again.
-		server.setContainers(containerFixture + "c3c3c3c3c3c3|new|alpine:3.19|running|Up 1 minute\n")
-		state.Click(hitRemoteToolsOpen)
-		host.until(t, func() bool { return !w.ui.remote.loading && len(w.ui.remote.rows) == 3 })
-
-		// Restoring the window is looking at it again too.
-		server.setContainers(containerFixture)
-		host.windows[0].config.OnMinimize(false)
-		host.until(t, func() bool { return !w.ui.remote.loading && len(w.ui.remote.rows) == 2 })
+		state.windowInactive = true
+		shows := host.windows[0].shows
+		state.closeEndedSession(shellID)
+		if len(state.sessions) != 1 {
+			t.Fatal("the ended container tab did not close")
+		}
+		if host.windows[0].shows != shows {
+			t.Fatal("a container shell ending while the app was in the background brought the tools window up")
+		}
 	})
 }
 
-func TestRemoteNativeWindowResizesWithReachableActionsAndPagination(t *testing.T) {
-	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
-		state, _, fake, _ := liveSession(t)
-		fake.mu.Lock()
-		fake.runCommand = (&remoteServer{}).run
-		fake.mu.Unlock()
-		state.options.OpenContentWindow = application.OpenContentWindow
-		state.Click(hitRemoteToolsOpen)
-		w := state.remoteWindows[0]
-		host.until(t, func() bool { return !w.ui.remote.loading })
-		w.ui.remote.procs = append(w.ui.remote.procs, w.ui.remote.procs...)
-		w.ui.remote.procs = append(w.ui.remote.procs, w.ui.remote.procs...)
-		w.ui.remote.procs = append(w.ui.remote.procs, w.ui.remote.procs...)
-		w.ui.rebuildRemoteRows()
-		for _, language := range []i18n.Language{i18n.Chinese, i18n.English} {
-			state.setLanguage(language)
-			for _, size := range []ui.Size{{Width: 600, Height: 500}, {Width: 1100, Height: 780}, {Width: 1400, Height: 900}} {
-				var canvas ui.Canvas
-				w.paint(&canvas, size)
-				for _, id := range []ui.ID{hitRemoteClose, hitRemoteRefresh, hitRemoteKill, hitRemoteNiceHigher, hitRemoteNext} {
-					hit, ok := hitByID(&canvas, id)
-					if !ok || hit.Bounds.X < 0 || hit.Bounds.Y < 0 || hit.Bounds.X+hit.Bounds.Width > size.Width+.01 || hit.Bounds.Y+hit.Bounds.Height > size.Height+.01 {
-						t.Fatalf("language %v viewport %+v: control %v is unreachable: %+v", language, size, id, hit)
-					}
-				}
-				w.click(hitRemoteNext)
-				if w.ui.remote.page != 1 {
-					t.Fatal("native pagination did not use its resized page size")
-				}
-				w.click(hitRemotePrevious)
-			}
-		}
-	})
+// A command tab that is no container shell has no container strip.
+func TestACommandTabHasNoContainerStrip(t *testing.T) {
+	world, options := newSharingWorld(t)
+	state := newTestState(t, options)
+	world.connectFirst(t, state)
+	source, _ := state.sessionByIDPointer(state.activeSessionID)
+	if err := state.openCommandTab(source, "top", "top"); err != nil {
+		t.Fatal(err)
+	}
+	session := &state.sessions[len(state.sessions)-1]
+	if session.containerName != "" || session.containerTools != nil {
+		t.Fatalf("a plain command tab took container %q", session.containerName)
+	}
 }

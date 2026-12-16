@@ -12,7 +12,7 @@ import { site } from '@/lib/seo';
  */
 export type Platform = 'macos' | 'windows' | 'linux';
 
-export type FileKind = 'dmg' | 'zip' | 'exe' | 'deb' | 'targz';
+export type FileKind = 'dmg' | 'zip' | 'exe' | 'deb' | 'rpm' | 'targz';
 
 export type DownloadFile = {
   /** `releases/latest/<key>` under the mirror host. */
@@ -34,6 +34,7 @@ export type DownloadContent = {
   title: string;
   description: string;
   platformLabels: Record<Platform, string>;
+  requirement: string;
   sourceNote: string;
   sourceLabel: string;
   install: string;
@@ -44,6 +45,7 @@ const kinds: Record<FileKind, { ext: string; en: string; zh: string }> = {
   zip: { ext: '.zip', en: 'Zip', zh: 'Zip' },
   exe: { ext: '.exe', en: 'Installer', zh: '安装程序' },
   deb: { ext: '.deb', en: 'Debian package', zh: 'Debian 包' },
+  rpm: { ext: '.rpm', en: 'RPM package', zh: 'RPM 包' },
   targz: { ext: '.tar.gz', en: 'Tarball', zh: '压缩包' },
 };
 
@@ -68,6 +70,8 @@ const catalog: {
   { key: 'motty-windows-arm64.zip', platform: 'windows', kind: 'zip', arch: 'arm64', label: portable },
   { key: 'motty_amd64.deb', platform: 'linux', kind: 'deb', arch: 'amd64' },
   { key: 'motty_arm64.deb', platform: 'linux', kind: 'deb', arch: 'arm64' },
+  { key: 'motty-x86_64.rpm', platform: 'linux', kind: 'rpm', arch: 'amd64' },
+  { key: 'motty-aarch64.rpm', platform: 'linux', kind: 'rpm', arch: 'arm64' },
   { key: 'motty-linux-amd64.tar.gz', platform: 'linux', kind: 'targz', arch: 'amd64' },
   { key: 'motty-linux-arm64.tar.gz', platform: 'linux', kind: 'targz', arch: 'arm64' },
 ];
@@ -83,6 +87,7 @@ export const download: Record<'en' | 'zh', DownloadContent> = {
     description:
       'Packages for macOS, Windows and Linux, served from Cloudflare R2. GitHub Releases stays the source of record.',
     platformLabels: { macos: 'macOS', windows: 'Windows', linux: 'Linux' },
+    requirement: 'Windows packages need Windows 10 or Windows Server 2016 or later.',
     sourceNote: 'The release, its notes and its checksums live on',
     sourceLabel: 'GitHub Releases',
     install: 'Installation notes',
@@ -91,6 +96,7 @@ export const download: Record<'en' | 'zh', DownloadContent> = {
     title: '下载 Motty',
     description: 'macOS、Windows 和 Linux 安装包，由 Cloudflare R2 提供下载。GitHub Releases 仍是源头。',
     platformLabels: { macos: 'macOS', windows: 'Windows', linux: 'Linux' },
+    requirement: 'Windows 安装包需要 Windows 10 或 Windows Server 2016 及更高版本。',
     sourceNote: '版本本身、更新说明和校验文件都在',
     sourceLabel: 'GitHub Releases',
     install: '安装说明',

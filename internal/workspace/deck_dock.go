@@ -30,11 +30,15 @@ func (deck *Deck) MoveWorkspace(id WorkspaceID, index int) error {
 // makes it active. Split always puts the new pane after its target; Insert is
 // for a pane that has to go before it, or take a ratio.
 func (deck *Deck) Insert(workspaceID WorkspaceID, target PaneID, axis Axis, ratio float32, placement Placement) (PaneID, error) {
+	return deck.insert(workspaceID, target, axis, ratio, placement, false)
+}
+
+func (deck *Deck) insert(workspaceID WorkspaceID, target PaneID, axis Axis, ratio float32, placement Placement, inTab bool) (PaneID, error) {
 	workspace, ok := deck.workspace(workspaceID)
 	if !ok {
 		return 0, ErrWorkspaceNotFound
 	}
-	if len(workspace.panes) >= MaxPanes {
+	if len(workspace.panes) >= deck.PaneLimit() {
 		return 0, ErrPaneLimit
 	}
 	if _, ok := workspace.pane(target); !ok {
@@ -42,11 +46,11 @@ func (deck *Deck) Insert(workspaceID WorkspaceID, target PaneID, axis Axis, rati
 	}
 	ratio = min(max(ratio, MinPaneRatio), MaxPaneRatio)
 	paneID := deck.allocatePaneID()
-	if err := workspace.layout.Split(SessionID(target), SessionID(paneID), axis, ratio, placement); err != nil {
+	if err := workspace.layout.split(SessionID(target), SessionID(paneID), axis, ratio, placement, inTab); err != nil {
 		return 0, err
 	}
 	workspace.panes = append(workspace.panes, Pane{ID: paneID})
-	workspace.activePane = paneID
+	workspace.focusPane(paneID)
 	workspace.revision++
 	deck.activeWorkspace = workspaceID
 	return paneID, nil
@@ -59,7 +63,7 @@ func (deck *Deck) CanDock(dst, src WorkspaceID) bool {
 	}
 	to, toOK := deck.workspace(dst)
 	from, fromOK := deck.workspace(src)
-	return toOK && fromOK && len(from.panes) > 0 && len(to.panes)+len(from.panes) <= MaxPanes
+	return toOK && fromOK && len(from.panes) > 0 && len(to.panes)+len(from.panes) <= deck.PaneLimit()
 }
 
 // Dock moves every pane of src into dst beside target and removes the emptied
@@ -125,4 +129,53 @@ func (deck *Deck) Dock(dst, src WorkspaceID, target PaneID, axis Axis, placement
 		}
 	}
 	return moved, nil
+}
+
+// ErrUndockOnly means the pane is the last one of its tab, so there is no tab
+// left behind to take it out of.
+var ErrUndockOnly = errors.New("workspace: the only pane of a tab cannot be undocked")
+
+// Undock takes one pane out of its tab and makes it a tab of its own at index
+// among the tabs (past the last is the last), titled title. It is the reverse of
+// Dock for a single pane: the session stays bound to the pane, now in the new
+// tab, and the tab it left keeps its other panes. The new tab becomes active.
+func (deck *Deck) Undock(workspaceID WorkspaceID, paneID PaneID, title string, index int) (WorkspaceID, error) {
+	source, ok := deck.workspace(workspaceID)
+	if !ok {
+		return 0, ErrWorkspaceNotFound
+	}
+	pane, ok := source.pane(paneID)
+	if !ok {
+		return 0, ErrPaneNotFound
+	}
+	if len(source.panes) < 2 {
+		return 0, ErrUndockOnly
+	}
+	if len(deck.workspaces) >= MaxWorkspaces {
+		return 0, ErrWorkspaceFull
+	}
+	sessionID := pane.SessionID
+	if sessionID != 0 {
+		_, _ = deck.Unbind(workspaceID, paneID)
+	}
+	if _, err := deck.ClosePane(workspaceID, paneID); err != nil {
+		if sessionID != 0 {
+			_ = deck.Bind(workspaceID, paneID, sessionID)
+		}
+		return 0, err
+	}
+	id, newPane, err := deck.Create(title)
+	if err != nil {
+		return 0, err
+	}
+	if sessionID != 0 {
+		if err := deck.Bind(id, newPane, sessionID); err != nil {
+			return id, err
+		}
+	}
+	if err := deck.MoveWorkspace(id, index); err != nil {
+		return id, err
+	}
+	deck.ActivateWorkspace(id)
+	return id, nil
 }

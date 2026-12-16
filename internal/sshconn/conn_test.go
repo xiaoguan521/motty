@@ -2,6 +2,8 @@ package sshconn
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	sshknownhosts "golang.org/x/crypto/ssh/knownhosts"
 )
 
 func TestDialContextNeedsAConnectedConn(t *testing.T) {
@@ -117,7 +120,6 @@ func TestUnknownHostKeyIsTrustedThenPasswordConnectsAndRemembers(t *testing.T) {
 		t.Fatalf("known-hosts file mode = %v, %v; want 0600", info, err)
 	}
 
-	// A second connection with the same file trusts the key without asking.
 	again := dial(t, server, func(c *Config) { c.KnownHostsPath = h.conn.config.KnownHostsPath })
 	status := again.until("a password prompt without a host-key prompt", func(s Status) bool {
 		if s.Phase == PhaseHostKeyPrompt {
@@ -158,37 +160,179 @@ func TestRejectingTheHostKeyFailsWithoutAuthenticating(t *testing.T) {
 	}
 }
 
-func TestChangedHostKeyFailsWithoutPromptingAndKeepsTheFile(t *testing.T) {
+// changedKeyHarness trusts one server key, restarts the server on the same
+// port with a different key, and returns the new connection, the trusted file
+// and the two public keys.
+func changedKeyHarness(t *testing.T) (h *harness, server *testServer, path string, trusted, offered ssh.PublicKey) {
+	t.Helper()
 	genuine := startServer(t, func(s *testServer) { s.password = "pw" })
 	first := dial(t, genuine, nil)
 	first.phase(PhaseHostKeyPrompt)
 	first.conn.TrustHostKey(true)
 	first.phase(PhasePasswordPrompt)
+	path = first.conn.config.KnownHostsPath
 	first.conn.Close()
-	path := first.conn.config.KnownHostsPath
-	trusted, _ := os.ReadFile(path)
 
-	// Same address and port, different key: a rebuilt server or an attacker.
 	_, port := genuine.host()
 	genuine.stop()
 	impostor := startServer(t, func(s *testServer) { s.port = port; s.password = "pw" })
-	h := dial(t, impostor, func(c *Config) { c.KnownHostsPath = path })
-	failed := h.until("a verdict", func(s Status) bool { return s.Phase == PhaseFailed || s.Phase == PhaseHostKeyPrompt })
-	if failed.Phase == PhaseHostKeyPrompt {
-		t.Fatal("a changed host key was offered for approval")
+	h = dial(t, impostor, func(c *Config) { c.KnownHostsPath = path })
+	t.Cleanup(func() {
+		h.conn.Close()
+		impostor.stop()
+	})
+	return h, impostor, path, genuine.hostKey.PublicKey(), impostor.hostKey.PublicKey()
+}
+
+func TestChangedHostKeyAsksAndUpdateReplacesTheRecord(t *testing.T) {
+	h, server, path, trusted, offered := changedKeyHarness(t)
+	prompt := h.phase(PhaseHostKeyPrompt)
+	if !prompt.HostKey.Changed {
+		t.Fatalf("a changed key did not say so: %+v", prompt.HostKey)
 	}
-	if !errors.Is(failed.Err, ErrHostKeyChanged) {
-		t.Fatalf("error = %v, want ErrHostKeyChanged", failed.Err)
+	if len(prompt.HostKey.Known) != 1 || prompt.HostKey.Known[0] != ssh.FingerprintSHA256(trusted) ||
+		prompt.HostKey.Fingerprint != ssh.FingerprintSHA256(offered) {
+		t.Fatalf("fingerprints = %+v", prompt.HostKey)
 	}
-	if len(failed.HostKey.Known) != 1 || failed.HostKey.Known[0] != ssh.FingerprintSHA256(genuine.hostKey.PublicKey()) ||
-		failed.HostKey.Fingerprint != ssh.FingerprintSHA256(impostor.hostKey.PublicKey()) {
-		t.Fatalf("fingerprints = %+v", failed.HostKey)
-	}
-	if after, _ := os.ReadFile(path); string(after) != string(trusted) {
-		t.Fatal("a changed key modified the known-hosts file")
-	}
-	if len(impostor.offered()) != 0 {
+	if len(server.offered()) != 0 {
 		t.Fatal("credentials were offered to a server with a changed key")
+	}
+
+	h.conn.TrustHostKey(true)
+	h.phase(PhasePasswordPrompt)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := net.JoinHostPort(h.conn.config.Host, itoa(h.conn.config.Port))
+	oldLine := sshknownhosts.Line([]string{address}, trusted)
+	newLine := sshknownhosts.Line([]string{address}, offered)
+	if strings.Contains(string(data), oldLine) {
+		t.Fatalf("the replaced record stayed: %q", data)
+	}
+	if !strings.Contains(string(data), newLine) {
+		t.Fatalf("the accepted key was not saved: %q", data)
+	}
+}
+
+func TestChangedHostKeyConnectOnceKeepsTheOldRecord(t *testing.T) {
+	h, _, path, _, _ := changedKeyHarness(t)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	h.phase(PhasePasswordPrompt)
+	after, _ := os.ReadFile(path)
+	if string(after) != string(before) {
+		t.Fatal("connecting once modified the known-hosts file")
+	}
+}
+
+func TestChangedHostKeyRejectedEndsTheConnectionWithoutWriting(t *testing.T) {
+	h, _, path, _, _ := changedKeyHarness(t)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.RejectHostKey()
+	failed := h.phase(PhaseFailed)
+	if !errors.Is(failed.Err, ErrHostKeyRejected) {
+		t.Fatalf("error = %v, want ErrHostKeyRejected", failed.Err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(before) {
+		t.Fatal("a rejected changed key modified the known-hosts file")
+	}
+}
+
+// Replacing a record touches only the plain records for that host and key
+// type; comments, malformed lines, markers, other types and other hosts stay.
+func TestRememberReplacingKeepsOtherRecords(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "known_hosts")
+	oldPublic, _ := newPrivate(t)
+	oldKey, err := ssh.NewPublicKey(oldPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPublic, _ := newPrivate(t)
+	newKey, err := ssh.NewPublicKey(newPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherType := newECDSAPublic(t)
+	const host, otherHost = "example.com", "other.example.com"
+	oldLine := sshknownhosts.Line([]string{host}, oldKey) + " old"
+	otherTypeLine := sshknownhosts.Line([]string{host}, otherType) + " ecdsa"
+	otherHostLine := sshknownhosts.Line([]string{otherHost}, oldKey)
+	revoked := "@revoked " + sshknownhosts.Line([]string{host}, otherType)
+	data := strings.Join([]string{oldLine, otherTypeLine, otherHostLine, revoked, "# a comment", "not a record"}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := newHostKeys(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.rememberReplacing(host, newKey); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(after)
+	if strings.Contains(text, oldLine) {
+		t.Fatalf("the old record stayed: %q", text)
+	}
+	for _, want := range []string{sshknownhosts.Line([]string{host}, newKey), otherTypeLine, otherHostLine, revoked, "# a comment", "not a record"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("rewriting lost %q: %q", want, text)
+		}
+	}
+}
+
+// A record imported with a hashed host pattern still answers for the host it
+// hides, so an update replaces it instead of leaving the old key behind.
+func TestRememberReplacingMatchesAHashedRecord(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "known_hosts")
+	oldPublic, _ := newPrivate(t)
+	oldKey, err := ssh.NewPublicKey(oldPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPublic, _ := newPrivate(t)
+	newKey, err := ssh.NewPublicKey(newPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "hidden.example.com"
+	fields := strings.Fields(string(ssh.MarshalAuthorizedKey(oldKey)))
+	hashedLine := sshknownhosts.HashHostname(host) + " " + fields[0] + " " + fields[1]
+	if err := os.WriteFile(path, []byte(hashedLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := newHostKeys(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.rememberReplacing(host, newKey); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(after)
+	if hashed := strings.Split(hashedLine, " ")[0]; strings.Contains(text, hashed) {
+		t.Fatalf("the hashed old record stayed: %q", text)
+	}
+	if !strings.Contains(text, sshknownhosts.Line([]string{host}, newKey)) {
+		t.Fatalf("the accepted key was not saved: %q", text)
 	}
 }
 
@@ -287,6 +431,43 @@ func TestEndpointKeyPolicyDoesNotFallBackToPassword(t *testing.T) {
 	}
 }
 
+// Equal is what a caller compares before lending one connection to another
+// endpoint. Two policies that differ in any part change how the endpoint logs
+// in, so none of them may pass; nil and empty identity lists differ too, since
+// one tries the default identities and the other tries none.
+func TestAuthenticationEqualitySeparatesPoliciesThatDiffer(t *testing.T) {
+	base := Authentication{Methods: AuthPublicKey | AuthKeyboardInteractive, RequirePublicKey: true, Agent: true}
+	changed := []struct {
+		name   string
+		change func(*Authentication)
+	}{
+		{"methods", func(a *Authentication) { a.Methods = AuthPassword }},
+		{"require public key", func(a *Authentication) { a.RequirePublicKey = false }},
+		{"agent", func(a *Authentication) { a.Agent = false }},
+		{"identities only", func(a *Authentication) { a.IdentitiesOnly = true }},
+		{"identity file", func(a *Authentication) { a.IdentityFiles = []string{"key"} }},
+		{"no identity files instead of the defaults", func(a *Authentication) { a.IdentityFiles = []string{} }},
+		{"additional identity file", func(a *Authentication) { a.AdditionalIdentityFiles = []string{"key"} }},
+		{"no additional identity files instead of none at all", func(a *Authentication) { a.AdditionalIdentityFiles = []string{} }},
+	}
+	for _, test := range changed {
+		t.Run(test.name, func(t *testing.T) {
+			other := base
+			test.change(&other)
+			if base.Equal(other) || other.Equal(base) {
+				t.Fatalf("%+v equals %+v, want the policies kept apart", base, other)
+			}
+		})
+	}
+	same := base
+	same.IdentityFiles = []string{"one", "two"}
+	also := same
+	also.IdentityFiles = []string{"one", "two"}
+	if !same.Equal(also) {
+		t.Fatal("the same policy was not recognized")
+	}
+}
+
 func TestUnauthorizedKeyFallsBackToPassword(t *testing.T) {
 	path, _ := writeKey(t, t.TempDir())
 	other := newSigner(t)
@@ -341,19 +522,81 @@ func TestEncryptedIdentityPromptsAfterHostTrustAndAuthenticates(t *testing.T) {
 	}
 }
 
-func TestSkippingEncryptedIdentityFallsBackToPassword(t *testing.T) {
+// An encrypted identity file must not preempt the ssh-agent: the agent can
+// authenticate without unlocking a key the server never asks a signature for.
+func TestAgentAuthenticatesWithoutUnlockingAnUnrelatedIdentity(t *testing.T) {
+	path := encryptedIdentity(t, "locked")
+	agentPath, public := startAgent(t, "manager-key")
+	server := startServer(t, func(s *testServer) { s.authorized = []ssh.PublicKey{public} })
+	h := dial(t, server, func(c *Config) {
+		c.IdentityFiles = []string{path}
+		c.Agent = true
+		c.AgentAddress = agentPath
+	})
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	connected := h.until("the agent to authenticate", func(status Status) bool {
+		return status.Phase == PhaseConnected || status.Phase == PhaseFailed
+	})
+	if connected.Phase != PhaseConnected || connected.Method != "publickey" || len(connected.Skipped) != 0 {
+		t.Fatalf("connected = %+v", connected)
+	}
+}
+
+// A key Motty keeps for itself follows the same rule.
+func TestAgentAuthenticatesWithoutUnlockingAStoredIdentity(t *testing.T) {
 	_, private := newPrivate(t)
 	block, err := ssh.MarshalPrivateKeyWithPassphrase(private, "", []byte("locked"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "id_ed25519")
-	if err := os.WriteFile(path, pemEncode(block), 0o600); err != nil {
-		t.Fatal(err)
+	const ref = StoredKeyPrefix + "work"
+	agentPath, public := startAgent(t, "manager-key")
+	server := startServer(t, func(s *testServer) { s.authorized = []ssh.PublicKey{public} })
+	h := dial(t, server, func(c *Config) {
+		c.IdentityFiles = []string{}
+		c.AdditionalIdentityFiles = []string{ref}
+		c.Agent = true
+		c.AgentAddress = agentPath
+		c.StoredKey = func(string) ([]byte, error) { return pemEncode(block), nil }
+	})
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	connected := h.until("the agent to authenticate", func(status Status) bool {
+		return status.Phase == PhaseConnected || status.Phase == PhaseFailed
+	})
+	if connected.Phase != PhaseConnected || connected.Method != "publickey" || len(connected.Skipped) != 0 {
+		t.Fatalf("connected = %+v", connected)
 	}
+}
+
+// The server decides whether a key is worth a signature before the client asks
+// for its passphrase: a key the server does not accept must not be unlocked,
+// the way OpenSSH leaves an unrelated encrypted identity alone.
+func TestUnauthorizedEncryptedIdentityIsNotUnlocked(t *testing.T) {
+	path := encryptedIdentity(t, "locked")
 	other := newSigner(t)
 	server := startServer(t, func(s *testServer) {
 		s.authorized = []ssh.PublicKey{other.PublicKey()}
+		s.password = "pw"
+	})
+	h := dial(t, server, func(c *Config) { c.IdentityFiles = []string{path} })
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	status := h.phase(PhasePasswordPrompt)
+	if len(status.Skipped) != 0 {
+		t.Fatalf("skipped = %v, want the refused encrypted key left alone", status.Skipped)
+	}
+	h.conn.SubmitPassword("pw")
+	if connected := h.phase(PhaseConnected); connected.Method != "password" {
+		t.Fatalf("connected = %+v", connected)
+	}
+}
+
+func TestSkippingEncryptedIdentityFallsBackToPassword(t *testing.T) {
+	path := encryptedIdentity(t, "locked")
+	server := startServer(t, func(s *testServer) {
+		s.authorized = []ssh.PublicKey{publicOf(t, path)}
 		s.password = "pw"
 	})
 	h := dial(t, server, func(c *Config) { c.IdentityFiles = []string{path} })
@@ -371,10 +614,44 @@ func TestSkippingEncryptedIdentityFallsBackToPassword(t *testing.T) {
 	}
 }
 
+// An encrypted RSA identity still offers SHA-2 signatures: which algorithms the
+// key can sign with is known from its public half, before it is unlocked.
+func TestEncryptedRSAIdentitySignsWithSHA2(t *testing.T) {
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(private, "", []byte("locked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "id_rsa")
+	if err := os.WriteFile(path, pemEncode(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := startServer(t, func(s *testServer) {
+		s.authorized = []ssh.PublicKey{signer.PublicKey()}
+		s.pubKeyAuths = []string{ssh.KeyAlgoRSASHA256}
+	})
+	h := dial(t, server, func(c *Config) { c.IdentityFiles = []string{path} })
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	h.phase(PhaseKeyPassphrasePrompt)
+	h.conn.SubmitKeyPassphrase("locked")
+	connected := h.phase(PhaseConnected)
+	if connected.Method != "publickey" {
+		t.Fatalf("connected = %+v", connected)
+	}
+}
+
 func TestConnectedStatusDetectsRemoteSystemOnASeparateSession(t *testing.T) {
 	server := startServer(t, func(server *testServer) {
 		server.password = "pw"
-		server.version = "SSH-2.0-OpenSSH_9.6" // probes run only on known implementations
+		server.version = "SSH-2.0-OpenSSH_9.6"
 		server.exec = func(command string) (string, uint32) {
 			if !strings.Contains(command, "/etc/os-release") {
 				t.Fatalf("system command = %q", command)
@@ -392,6 +669,60 @@ func TestConnectedStatusDetectsRemoteSystemOnASeparateSession(t *testing.T) {
 	})
 	if status.Method != "password" {
 		t.Fatalf("connected status = %+v", status)
+	}
+}
+
+// fnOS serves Debian's OpenSSH, so its banner names the distribution it was
+// built from. That guess is never reported: the host is asked first, and the
+// badge does not flip from Debian to fnOS when the answer arrives.
+func TestTheBannerGuessIsNotReportedWhileTheHostIsBeingAsked(t *testing.T) {
+	release := make(chan struct{})
+	server := startServer(t, func(server *testServer) {
+		server.password = "pw"
+		server.version = "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u7"
+		server.exec = func(string) (string, uint32) {
+			<-release
+			return "kernel=Linux\nid=debian\nmarker=/usr/trim\n", 0
+		}
+	})
+	h := dial(t, server, nil)
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	h.phase(PhasePasswordPrompt)
+	h.conn.SubmitPassword("pw")
+	connected := h.phase(PhaseConnected)
+	if connected.System != SystemUnknown {
+		t.Fatalf("the banner named the host as %v before it was asked", connected.System)
+	}
+	close(release)
+	status := h.until("the host's own answer", func(status Status) bool {
+		return status.System == SystemFnOS
+	})
+	if status.SystemProvisional {
+		t.Fatal("the host's own answer was marked as a guess")
+	}
+}
+
+// recorderCloser records that it was released.
+type recorderCloser struct{ closed bool }
+
+func (closer *recorderCloser) Close() error { closer.closed = true; return nil }
+
+// TestACloserRegisteredAfterTheDrainIsReleasedAtOnce covers the race the probe
+// leaves open: a session handed to the connection just as it closes must still
+// be released, or "released with the connection" is only luck.
+func TestACloserRegisteredAfterTheDrainIsReleasedAtOnce(t *testing.T) {
+	conn := &Conn{}
+	before := &recorderCloser{}
+	conn.addCloser(before)
+	conn.closeAuxiliary()
+	if !before.closed {
+		t.Fatal("a closer registered before the drain was never released")
+	}
+	after := &recorderCloser{}
+	conn.addCloser(after)
+	if !after.closed {
+		t.Fatal("a closer registered after the drain was never released")
 	}
 }
 
@@ -429,6 +760,302 @@ func TestKeyboardInteractiveAsksEveryQuestionOfOneRoundAtOnce(t *testing.T) {
 	}
 }
 
+func TestKeyboardInteractiveMultiRoundPasswordChange(t *testing.T) {
+	server := startServer(t, func(s *testServer) {
+		s.interactive = func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			ans, err := ask("", "", []string{"Password: "}, []bool{false})
+			if err != nil || len(ans) != 1 || ans[0] != "oldpass" {
+				return nil, os.ErrPermission
+			}
+
+			if _, err := ask("", "You are required to change your password immediately.", nil, nil); err != nil {
+				return nil, err
+			}
+			ans, err = ask("", "Changing password for tester.", []string{"Current password: "}, []bool{false})
+			if err != nil || len(ans) != 1 || ans[0] != "oldpass" {
+				return nil, os.ErrPermission
+			}
+
+			ans, err = ask("", "", []string{"New password: "}, []bool{false})
+			if err != nil || len(ans) != 1 {
+				return nil, os.ErrPermission
+			}
+			if ans[0] == "short" {
+				if _, err := ask("", "BAD PASSWORD: The password is too short.", nil, nil); err != nil {
+					return nil, err
+				}
+				ans, err = ask("", "", []string{"New password: "}, []bool{false})
+				if err != nil || len(ans) != 1 {
+					return nil, os.ErrPermission
+				}
+			}
+			newPass := ans[0]
+			confirm, err := ask("", "", []string{"Retype new password: "}, []bool{false})
+			if err != nil || len(confirm) != 1 || confirm[0] != newPass {
+				return nil, os.ErrPermission
+			}
+			return nil, nil
+		}
+	})
+	h := dial(t, server, nil)
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+
+	steps := []struct {
+		round       int
+		wantText    string
+		wantContext string
+		answer      string
+	}{
+		{round: 1, wantText: "Password: ", answer: "oldpass"},
+		{round: 2, wantText: "Current password: ", wantContext: "You are required to change your password immediately.\nChanging password for tester.", answer: "oldpass"},
+		{round: 3, wantText: "New password: ", answer: "short"},
+		{round: 4, wantText: "New password: ", wantContext: "BAD PASSWORD: The password is too short.", answer: "NewStrongPass!9"},
+		{round: 5, wantText: "Retype new password: ", answer: "NewStrongPass!9"},
+	}
+	for _, step := range steps {
+		status := h.until("password change round", func(s Status) bool {
+			return s.Phase == PhasePasswordPrompt && s.Round == step.round
+		})
+		if status.Attempt != 1 {
+			t.Fatalf("round %d: attempt = %d, want 1", step.round, status.Attempt)
+		}
+		if len(status.Questions) != 1 || status.Questions[0].Text != step.wantText || status.Questions[0].Context != step.wantContext {
+			t.Fatalf("round %d: questions = %+v, want text=%q context=%q", step.round, status.Questions, step.wantText, step.wantContext)
+		}
+		h.conn.SubmitPassword(step.answer)
+	}
+	if connected := h.phase(PhaseConnected); connected.Method != "keyboard-interactive" {
+		t.Fatalf("method = %q, want keyboard-interactive", connected.Method)
+	}
+}
+
+func TestKeyboardInteractiveRetryStillCapsAtThreeAttempts(t *testing.T) {
+	server := startServer(t, func(s *testServer) {
+		s.question = "Password: "
+		s.password = "right"
+	})
+	h := dial(t, server, nil)
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	for attempt := 1; attempt <= 3; attempt++ {
+		status := h.until("keyboard-interactive attempt", func(s Status) bool {
+			return s.Phase == PhasePasswordPrompt && s.Attempt == attempt
+		})
+		if status.Round != 1 {
+			t.Fatalf("attempt %d: round = %d, want 1", attempt, status.Round)
+		}
+		h.conn.SubmitPassword("wrong")
+	}
+	failed := h.phase(PhaseFailed)
+	if !errors.Is(failed.Err, ErrAuthFailed) {
+		t.Fatalf("error = %v, want ErrAuthFailed", failed.Err)
+	}
+	if got := server.offered(); len(got) != 3 {
+		t.Fatalf("server saw %d passwords %v, want 3", len(got), got)
+	}
+}
+
+func TestKeyboardInteractiveZeroQuestionFailureFallsBackToPassword(t *testing.T) {
+	server := startServer(t, func(s *testServer) {
+		s.password = "secret"
+		s.interactive = func(_ ssh.ConnMetadata, _ ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			return nil, os.ErrPermission
+		}
+	})
+	h := dial(t, server, nil)
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	status := h.phase(PhasePasswordPrompt)
+	if status.Attempt != 1 || status.Round != 1 {
+		t.Fatalf("status = attempt %d round %d, want 1/1", status.Attempt, status.Round)
+	}
+	h.conn.SubmitPassword("secret")
+	if connected := h.phase(PhaseConnected); connected.Method != "password" {
+		t.Fatalf("method = %q, want password", connected.Method)
+	}
+}
+
+func TestKeyboardInteractiveBoundsNotificationOnlyRounds(t *testing.T) {
+	t.Run("too many consecutive notices", func(t *testing.T) {
+		server := startServer(t, func(s *testServer) {
+			s.interactive = func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				for range maxInteractiveNotices + 2 {
+					if _, err := ask("", "still waiting...", nil, nil); err != nil {
+						return nil, err
+					}
+				}
+				return nil, nil
+			}
+		})
+		h := dial(t, server, nil)
+		h.phase(PhaseHostKeyPrompt)
+		h.conn.TrustHostKey(false)
+		failed := h.phase(PhaseFailed)
+		if !errors.Is(failed.Err, ErrAuthFailed) || !strings.Contains(failed.Err.Error(), "too many interactive authentication notices") {
+			t.Fatalf("error = %v, want ErrAuthFailed for too many notices", failed.Err)
+		}
+	})
+
+	t.Run("oversized notice", func(t *testing.T) {
+		server := startServer(t, func(s *testServer) {
+			s.interactive = func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				chunk := strings.Repeat("x", maxInteractiveNoticeBytes/2+64)
+				for range 3 {
+					if _, err := ask("", chunk, nil, nil); err != nil {
+						return nil, err
+					}
+				}
+				return nil, nil
+			}
+		})
+		h := dial(t, server, nil)
+		h.phase(PhaseHostKeyPrompt)
+		h.conn.TrustHostKey(false)
+		failed := h.phase(PhaseFailed)
+		if !errors.Is(failed.Err, ErrAuthFailed) || !strings.Contains(failed.Err.Error(), "notice is too large") {
+			t.Fatalf("error = %v, want ErrAuthFailed for oversized notice", failed.Err)
+		}
+	})
+
+	t.Run("notices count toward exchange round limit", func(t *testing.T) {
+		server := startServer(t, func(s *testServer) {
+			s.interactive = func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				for range maxInteractiveRounds {
+					if _, err := ask("", "notice", nil, nil); err != nil {
+						return nil, err
+					}
+					if _, err := ask("", "", []string{"Password: "}, []bool{false}); err != nil {
+						return nil, err
+					}
+				}
+				return nil, nil
+			}
+		})
+		h := dial(t, server, nil)
+		h.phase(PhaseHostKeyPrompt)
+		h.conn.TrustHostKey(false)
+		for round := 1; ; round++ {
+			status := h.until("prompt or failure", func(s Status) bool {
+				return (s.Phase == PhasePasswordPrompt && s.Round == round) || s.Phase == PhaseFailed
+			})
+			if status.Phase == PhaseFailed {
+				if !errors.Is(status.Err, ErrAuthFailed) || !strings.Contains(status.Err.Error(), "too many interactive authentication rounds") {
+					t.Fatalf("error = %v, want ErrAuthFailed for too many rounds", status.Err)
+				}
+
+				if round-1 > maxInteractiveRounds/2 {
+					t.Fatalf("answered %d question rounds, expected cap at %d", round-1, maxInteractiveRounds/2)
+				}
+				break
+			}
+			h.conn.SubmitPassword("pw")
+		}
+	})
+}
+
+func TestKeyboardInteractivePreservedAfterPartialSuccessAndOtherFactorFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failFirstAttempt bool
+	}{
+		{name: "partial success on first try then publickey fails"},
+		{name: "retry then partial success then publickey fails", failFirstAttempt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyPath, _ := writeKey(t, t.TempDir())
+			var pubKeyAttempts int
+			var stage2Called bool
+
+			stage2 := func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				stage2Called = true
+				ans, err := ask("", "", []string{"Second factor: "}, []bool{false})
+				if err != nil || len(ans) != 1 || ans[0] != "otp-999" {
+					return nil, os.ErrPermission
+				}
+				return nil, nil
+			}
+			server := startServer(t, func(s *testServer) {
+				s.interactive = func(_ ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+					ans, err := ask("", "", []string{"Password: "}, []bool{false})
+					if err != nil || len(ans) != 1 || ans[0] != "first-ok" {
+						return nil, os.ErrPermission
+					}
+					return nil, &ssh.PartialSuccessError{
+						Next: ssh.ServerAuthCallbacks{
+							PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+								pubKeyAttempts++
+								return nil, os.ErrPermission
+							},
+							KeyboardInteractiveCallback: stage2,
+						},
+					}
+				}
+			})
+
+			host, port := server.host()
+			h := dial(t, server, func(c *Config) {
+				c.IdentityFiles = []string{keyPath}
+				c.Authentication = map[Endpoint]Authentication{
+					{Host: host, Port: port, User: "tester"}: {
+						Methods:       AuthPublicKey | AuthKeyboardInteractive,
+						IdentityFiles: []string{keyPath},
+					},
+				}
+			})
+			h.phase(PhaseHostKeyPrompt)
+			h.conn.TrustHostKey(false)
+
+			var first Status
+			if tc.failFirstAttempt {
+				s1 := h.until("first factor attempt 1", func(s Status) bool {
+					return s.Phase == PhasePasswordPrompt && s.Attempt == 1 && len(s.Questions) == 1 && s.Questions[0].Text == "Password: "
+				})
+				if s1.Round != 1 {
+					t.Fatalf("attempt 1 round = %d, want 1", s1.Round)
+				}
+				h.conn.SubmitPassword("wrong")
+				s2 := h.until("first factor attempt 2", func(s Status) bool {
+					return s.Phase == PhasePasswordPrompt && s.Attempt == 2 && len(s.Questions) == 1 && s.Questions[0].Text == "Password: "
+				})
+				if s2.Round != 1 {
+					t.Fatalf("attempt 2 round = %d, want 1", s2.Round)
+				}
+				first = s2
+				h.conn.SubmitPassword("first-ok")
+			} else {
+				first = h.until("first factor", func(s Status) bool {
+					return s.Phase == PhasePasswordPrompt && s.Attempt == 1 && len(s.Questions) == 1 && s.Questions[0].Text == "Password: "
+				})
+				h.conn.SubmitPassword("first-ok")
+			}
+
+			second := h.until("second factor", func(s Status) bool {
+				return s.Phase == PhasePasswordPrompt && len(s.Questions) == 1 && s.Questions[0].Text == "Second factor: "
+			})
+			if second.Attempt != 1 || second.Round != 1 {
+				t.Fatalf("second factor status = attempt %d round %d, want 1/1", second.Attempt, second.Round)
+			}
+
+			if first.Prompt == 0 || second.Prompt <= first.Prompt {
+				t.Fatalf("prompt numbers = %d then %d, want the second one to be new", first.Prompt, second.Prompt)
+			}
+			h.conn.SubmitPassword("otp-999")
+
+			connected := h.phase(PhaseConnected)
+			if connected.Method != "keyboard-interactive" {
+				t.Fatalf("method = %q, want keyboard-interactive", connected.Method)
+			}
+			if pubKeyAttempts == 0 {
+				t.Fatal("expected publickey to be tried and refused before falling back to keyboard-interactive")
+			}
+			if !stage2Called {
+				t.Fatal("expected second keyboard-interactive challenge to run")
+			}
+		})
+	}
+}
+
 func TestClosingDuringAPromptCancelsAndReleasesTheGoroutine(t *testing.T) {
 	for name, phase := range map[string]Phase{"host key": PhaseHostKeyPrompt, "password": PhasePasswordPrompt} {
 		t.Run(name, func(t *testing.T) {
@@ -456,14 +1083,14 @@ func TestAnswersOutOfPhaseAreIgnored(t *testing.T) {
 	server := startServer(t, func(s *testServer) { s.password = "pw" })
 	h := dial(t, server, nil)
 	h.phase(PhaseHostKeyPrompt)
-	h.conn.SubmitPassword("early") // not asked yet: must neither unblock nor leak
+	h.conn.SubmitPassword("early")
 	time.Sleep(50 * time.Millisecond)
 	if h.conn.Status().Phase != PhaseHostKeyPrompt {
 		t.Fatal("a password answered the host-key prompt")
 	}
 	h.conn.TrustHostKey(false)
 	h.phase(PhasePasswordPrompt)
-	h.conn.TrustHostKey(true) // stale answer
+	h.conn.TrustHostKey(true)
 	if h.conn.Status().Phase != PhasePasswordPrompt {
 		t.Fatal("a stale host-key answer advanced the password prompt")
 	}
@@ -475,7 +1102,7 @@ func TestAnswersOutOfPhaseAreIgnored(t *testing.T) {
 func TestUnreachableHostFailsWithTheAddress(t *testing.T) {
 	server := startServer(t, nil)
 	host, port := server.host()
-	server.listener.Close() // nothing listens on this port now
+	server.listener.Close()
 	h := dial(t, server, func(c *Config) { c.Host, c.Port = host, port })
 	failed := h.phase(PhaseFailed)
 	if failed.Err == nil || !strings.Contains(failed.Err.Error(), host+":"+itoa(port)) {
@@ -486,10 +1113,13 @@ func TestUnreachableHostFailsWithTheAddress(t *testing.T) {
 	}
 }
 
-// The user once trusted this address under a different key type. OpenSSH
-// offers only the algorithms on file; a server without that key type then
-// cannot connect, which is not the same as its key having changed.
-func TestKnownKeyOfAnotherTypeIsNotReportedAsAChangedKey(t *testing.T) {
+// The user once trusted this address under a different key type, and the
+// server no longer has it (a replaced firmware, a regenerated key set). Like
+// OpenSSH, the saved type is preferred but not the only one offered, so the
+// handshake succeeds and the user is asked about a key never stored for the
+// address; it is not a changed key, and no credentials are sent before the
+// answer.
+func TestKnownKeyOfAnotherTypeAsksInsteadOfFailingTheHandshake(t *testing.T) {
 	server := startServer(t, func(s *testServer) { s.password = "pw" })
 	host, port := server.host()
 	path := filepath.Join(t.TempDir(), "known_hosts")
@@ -499,14 +1129,19 @@ func TestKnownKeyOfAnotherTypeIsNotReportedAsAChangedKey(t *testing.T) {
 	}
 	h := dial(t, server, func(c *Config) { c.KnownHostsPath = path })
 	status := h.until("a verdict", func(s Status) bool { return s.Phase == PhaseFailed || s.Phase == PhaseHostKeyPrompt })
-	if status.Phase == PhaseHostKeyPrompt {
-		t.Fatal("an ed25519 key was offered for a host trusted under ECDSA")
+	if status.Phase != PhaseHostKeyPrompt {
+		t.Fatalf("the handshake failed instead of asking about the new key: %v", status.Err)
 	}
-	if errors.Is(status.Err, ErrHostKeyChanged) {
-		t.Fatalf("a different key type was reported as a changed key: %v", status.Err)
+	if status.HostKey.Changed || len(status.HostKey.Known) != 0 {
+		t.Fatalf("a different key type was reported as a changed key: %+v", status.HostKey)
 	}
 	if len(server.offered()) != 0 {
-		t.Fatal("credentials reached a server whose key type is not on file")
+		t.Fatal("credentials reached the server before its key was trusted")
+	}
+	h.conn.TrustHostKey(true)
+	h.phase(PhasePasswordPrompt)
+	if !strings.Contains(h.knownHosts(), "ssh-ed25519") || !strings.Contains(h.knownHosts(), "ecdsa-sha2-nistp256") {
+		t.Fatalf("both key types should be on file: %q", h.knownHosts())
 	}
 }
 
@@ -629,6 +1264,67 @@ func TestProxyJumpsAuthenticateEveryEndpointInRouteOrder(t *testing.T) {
 	}
 }
 
+func TestDialProxyJumpContextUsesInnermostAuthenticatedJump(t *testing.T) {
+	target := startServer(t, func(server *testServer) { server.password = "target-secret" })
+	targetHost, targetPort := target.host()
+	targetAddress := net.JoinHostPort(targetHost, itoa(targetPort))
+	inner := startServer(t, func(server *testServer) {
+		server.password = "inner-secret"
+		server.direct = targetAddress
+	})
+	innerHost, innerPort := inner.host()
+	innerAddress := net.JoinHostPort(innerHost, itoa(innerPort))
+	outer := startServer(t, func(server *testServer) {
+		server.password = "outer-secret"
+		server.direct = innerAddress
+	})
+	outerHost, outerPort := outer.host()
+	route := []Endpoint{
+		{Host: outerHost, Port: outerPort, User: "outer-user"},
+		{Host: innerHost, Port: innerPort, User: "inner-user"},
+	}
+
+	h := dial(t, target, func(config *Config) { config.ProxyJumps = route })
+	for _, step := range []struct {
+		endpoint Endpoint
+		password string
+	}{
+		{route[0], "outer-secret"},
+		{route[1], "inner-secret"},
+		{Endpoint{Host: targetHost, Port: targetPort, User: "tester"}, "target-secret"},
+	} {
+		h.phase(PhaseHostKeyPrompt)
+		h.conn.TrustHostKey(false)
+		h.phase(PhasePasswordPrompt)
+		h.conn.SubmitPassword(step.password)
+	}
+	h.phase(PhaseConnected)
+
+	stream, err := h.conn.DialProxyJumpContext(context.Background(), Endpoint{Host: targetHost, Port: targetPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, _, _, err := ssh.NewClientConn(stream, targetAddress, &ssh.ClientConfig{
+		User: "tester", Auth: []ssh.AuthMethod{ssh.Password("target-secret")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		_ = stream.Close()
+		t.Fatalf("new target handshake through the authenticated jump: %v", err)
+	}
+	_ = client.Close()
+
+	if got := len(outer.offered()); got != 1 {
+		t.Fatalf("outer jump authentication count = %d, want one", got)
+	}
+	if got := len(inner.offered()); got != 1 {
+		t.Fatalf("inner jump authentication count = %d, want one", got)
+	}
+	if got := len(target.offered()); got != 2 {
+		t.Fatalf("target authentication count = %d, want initial and verification handshakes", got)
+	}
+}
+
 func TestProxyJumpRefusalDoesNotFallBackToADirectConnection(t *testing.T) {
 	target := startServer(t, func(server *testServer) { server.password = "target-secret" })
 	jump := startServer(t, func(server *testServer) { server.password = "jump-secret" })
@@ -709,8 +1405,7 @@ func TestCancelClosesEveryEstablishedProxyJumpConnection(t *testing.T) {
 		h.conn.SubmitPassword(password)
 	}
 	h.phase(PhaseConnected)
-	// A server counts its connection on its own goroutine, after its handshake
-	// returns, which can trail the client's PhaseConnected on a loaded runner.
+
 	for name, server := range map[string]*testServer{"outer": outer, "inner": inner, "target": target} {
 		server := server
 		waitFor(t, "the "+name+" connection to be counted", func() bool { return server.activeConnections() == 1 })
@@ -773,5 +1468,127 @@ func TestUnusableIdentityIsReportedWithItsReason(t *testing.T) {
 	status := h.phase(PhasePasswordPrompt)
 	if len(status.Skipped) != 1 || !strings.HasPrefix(status.Skipped[0], path+" (") {
 		t.Fatalf("skipped = %q, want only the unreadable key and its reason", status.Skipped)
+	}
+}
+
+func TestStoredKeyAuthenticatesAndAsksForItsPassphraseUnderItsName(t *testing.T) {
+	_, private := newPrivate(t)
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(private, "", []byte("locked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = StoredKeyPrefix + "work"
+	server := startServer(t, func(s *testServer) { s.authorized = []ssh.PublicKey{signer.PublicKey()}; s.password = "unused" })
+	var asked []string
+	h := dial(t, server, func(c *Config) {
+		c.IdentityFiles = []string{}
+		c.AdditionalIdentityFiles = []string{ref}
+		c.StoredKey = func(name string) ([]byte, error) {
+			asked = append(asked, name)
+			return pemEncode(block), nil
+		}
+	})
+	if status := h.phase(PhaseHostKeyPrompt); len(asked) != 0 || status.IdentityPath != "" {
+		t.Fatalf("a stored key was read before the host was trusted: %v", asked)
+	}
+	h.conn.TrustHostKey(false)
+	if prompt := h.phase(PhaseKeyPassphrasePrompt); prompt.IdentityPath != ref {
+		t.Fatalf("prompt names %q, want the stored key's reference", prompt.IdentityPath)
+	}
+	h.conn.SubmitKeyPassphrase("locked")
+	if connected := h.phase(PhaseConnected); connected.Method != "publickey" {
+		t.Fatalf("method = %q", connected.Method)
+	}
+}
+
+func TestMissingStoredKeyIsReportedNotSilentlySkipped(t *testing.T) {
+	_, otherSigner := writeKey(t, t.TempDir())
+	server := startServer(t, func(s *testServer) { s.authorized = []ssh.PublicKey{otherSigner.PublicKey()}; s.password = "pw" })
+	const ref = StoredKeyPrefix + "gone"
+	h := dial(t, server, func(c *Config) {
+		c.IdentityFiles = []string{}
+		c.AdditionalIdentityFiles = []string{ref}
+		c.StoredKey = func(string) ([]byte, error) { return nil, errors.New("not saved") }
+	})
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	status := h.phase(PhasePasswordPrompt)
+	if len(status.Skipped) != 1 || !strings.Contains(status.Skipped[0], ref) || !strings.Contains(status.Skipped[0], "not saved") {
+		t.Fatalf("skipped = %v", status.Skipped)
+	}
+}
+
+// A server may support nothing but diffie-hellman-group-exchange-sha256, a
+// secure key exchange the library implements but leaves out of its own default
+// offer. A host added without an algorithm choice must still reach it.
+func TestADefaultHostReachesAServerThatOnlyOffersGroupExchange(t *testing.T) {
+	server := startServer(t, func(s *testServer) {
+		s.password = "pw"
+		s.algorithms = &ssh.Config{KeyExchanges: []string{ssh.KeyExchangeDHGEXSHA256}}
+	})
+	h := dial(t, server, nil)
+	h.phase(PhaseHostKeyPrompt)
+	h.conn.TrustHostKey(false)
+	h.phase(PhasePasswordPrompt)
+	h.conn.SubmitPassword("pw")
+	connected := h.phase(PhaseConnected)
+	if connected.Negotiated.KeyExchange != ssh.KeyExchangeDHGEXSHA256 {
+		t.Fatalf("negotiated %q", connected.Negotiated.KeyExchange)
+	}
+}
+
+func TestIsRemoteForwardRefused(t *testing.T) {
+	if !IsRemoteForwardRefused(errors.New("portforward: listen on 127.0.0.1:8080: ssh: tcpip-forward request denied by peer")) {
+		t.Fatal("IsRemoteForwardRefused = false, want true for tcpip-forward denial")
+	}
+	if IsRemoteForwardRefused(errors.New("connection refused")) {
+		t.Fatal("IsRemoteForwardRefused = true, want false for unrelated error")
+	}
+	if IsRemoteForwardRefused(nil) {
+		t.Fatal("IsRemoteForwardRefused(nil) = true, want false")
+	}
+}
+
+// A command waits for the interactive shell to be accepted, and no longer than
+// its context or the connection allows; a connection without a shell does not
+// hold it at all.
+func TestCommandReadyWaitsForTheShell(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := &Conn{ctx: ctx, cancel: cancel, primary: make(chan struct{})}
+	short, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	if err := conn.CommandReady(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CommandReady before the shell = %v, want the context's deadline", err)
+	}
+	ready := make(chan error, 1)
+	go func() { ready <- conn.CommandReady(context.Background()) }()
+	select {
+	case err := <-ready:
+		t.Fatalf("CommandReady returned %v before the shell was accepted", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	conn.releasePrimaryShell()
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatalf("CommandReady after the shell = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CommandReady still waiting after the shell was accepted")
+	}
+
+	closing, closeConn := context.WithCancel(context.Background())
+	ended := &Conn{ctx: closing, cancel: closeConn, primary: make(chan struct{})}
+	closeConn()
+	if err := ended.CommandReady(context.Background()); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("CommandReady on a closed connection = %v, want ErrCanceled", err)
+	}
+	if err := (&Conn{}).CommandReady(context.Background()); err != nil {
+		t.Fatalf("CommandReady without a shell = %v", err)
 	}
 }

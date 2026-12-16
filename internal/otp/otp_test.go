@@ -103,6 +103,23 @@ func TestStringRoundTripsAndKeepsTheHOTPPlace(t *testing.T) {
 	}
 }
 
+func TestParseDecodesTheLabelOnce(t *testing.T) {
+	secret, err := Parse("otpauth://totp/Corp:a%2541b?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secret.Issuer != "Corp" || secret.Account != "a%41b" {
+		t.Fatalf("issuer %q account %q", secret.Issuer, secret.Account)
+	}
+	again, err := Parse(secret.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Issuer != "Corp" || again.Account != "a%41b" {
+		t.Fatalf("round trip: issuer %q account %q", again.Issuer, again.Account)
+	}
+}
+
 func TestRemainingCountsDownWithinThePeriod(t *testing.T) {
 	secret := Secret{Kind: TOTP, Period: 30}
 	if got := secret.Remaining(time.Unix(59, 0)); got != time.Second {
@@ -120,6 +137,7 @@ func TestQuestionWordingIsRecognised(t *testing.T) {
 	for question, want := range map[string]bool{
 		"Verification code: ": true, "Enter OTP:": true, "Authenticator code": true, "Duo passcode or option (1-3):": true,
 		"请输入动态口令:": true, "请输入登录口令:": false, "Password: ": false, "Password for alice@host:": false, "": false,
+		"請輸入驗證碼：": true, "請輸入一次性密碼：": true, "請輸入登入密碼：": false,
 	} {
 		if got := LooksLikeQuestion(question); got != want {
 			t.Errorf("%q: %v", question, got)

@@ -6,18 +6,23 @@ import (
 	"unicode/utf8"
 
 	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
 )
 
 var fileNoticeHits = tree.Feature("file-notices")
 var hitFileNotices = tree.Sub(fileNoticeHits, tree.Name("dismiss"))
+var hitFileNoticeAction = tree.Sub(fileNoticeHits, tree.Name("action"))
 
 const maxFileNoticeDetailRunes = 240
 
 type fileNotice struct {
-	id            ui.ID
+	id            gfx.ID
 	title, detail string
 	kind          components.ToastType
+	// action is the button beside the text, when the notice offers one.
+	action      gfx.ID
+	actionLabel string
+	onAction    func()
 }
 type fileNotices struct {
 	queue components.ToastQueue
@@ -42,6 +47,40 @@ func (notices *fileNotices) show(title, detail string, kind components.ToastType
 	if evicted, ok := notices.queue.Add(id, now, false); ok {
 		notices.removeItem(evicted)
 		notices.items = append(notices.items, fileNotice{id: id, title: title, detail: detail, kind: kind})
+	}
+}
+
+// showAction queues a notice with an action button. It is how news that needs
+// no immediate answer is announced without a dialog taking the keyboard from
+// what the user is doing; whatever it announces must also have a lasting place,
+// since the notice expires.
+func (notices *fileNotices) showAction(notice fileNotice) {
+	if notice.onAction == nil {
+		for _, item := range notices.items {
+			if item.action == notice.action && item.title == notice.title && item.detail == notice.detail {
+				return
+			}
+		}
+	}
+	notices.next++
+	notice.id = hitFileNotices.At(notices.next)
+	if notice.onAction != nil {
+		notice.action = hitFileNoticeAction.At(notices.next)
+	}
+	if evicted, ok := notices.queue.Add(notice.id, time.Now(), false); ok {
+		notices.removeItem(evicted)
+		notices.items = append(notices.items, notice)
+	}
+}
+
+// dismissAction removes the notice whose button is action.
+func (notices *fileNotices) dismissAction(action gfx.ID) {
+	for _, item := range notices.items {
+		if item.action == action {
+			notices.queue.Remove(item.id)
+			notices.removeItem(item.id)
+			return
+		}
 	}
 }
 
@@ -82,7 +121,7 @@ func elideMiddleRunes(value string, limit int) string {
 	right := kept / 2
 	return string(runes[:left]) + "…" + string(runes[len(runes)-right:])
 }
-func (notices *fileNotices) removeItem(id ui.ID) {
+func (notices *fileNotices) removeItem(id gfx.ID) {
 	for i, item := range notices.items {
 		if item.id == id {
 			notices.items = append(notices.items[:i], notices.items[i+1:]...)
@@ -90,7 +129,17 @@ func (notices *fileNotices) removeItem(id ui.ID) {
 		}
 	}
 }
-func (notices *fileNotices) click(id ui.ID) bool {
+func (notices *fileNotices) click(id gfx.ID) bool {
+	if id.Scope() == hitFileNoticeAction {
+		for _, item := range notices.items {
+			if item.action == id {
+				notices.dismissAction(id)
+				item.onAction()
+				break
+			}
+		}
+		return true
+	}
 	if id.Scope() != hitFileNotices {
 		return false
 	}
@@ -98,7 +147,11 @@ func (notices *fileNotices) click(id ui.ID) bool {
 	notices.removeItem(id)
 	return true
 }
-func (notices *fileNotices) paint(canvas *ui.Canvas, theme ui.Theme, bounds ui.Rect) {
+
+// paintAt draws the notices in the corner the notification-position setting
+// picks. A window that has no setting keeps the top center Motty has always
+// used.
+func (notices *fileNotices) paintAt(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.Rect, position components.ToastPosition) {
 	now := time.Now()
 	for {
 		id, ok := notices.queue.Expire(now)
@@ -110,9 +163,10 @@ func (notices *fileNotices) paint(canvas *ui.Canvas, theme ui.Theme, bounds ui.R
 	offset := float32(0)
 	for _, item := range notices.items {
 		snapshot := components.ToastSnapshot{Title: item.title, Description: item.detail, Type: item.kind, OffsetY: offset}
-		layout := components.PaintToast(canvas, theme, bounds, snapshot, components.ToastOptions{Layer: tooltipLayer + 1, DismissID: item.id, Position: components.ToastTopCenter})
+		layout := components.PaintToast(canvas, theme, bounds, snapshot, components.ToastOptions{Layer: tooltipLayer + 1, DismissID: item.id, ActionID: item.action, ActionLabel: item.actionLabel, Position: position})
 		offset += layout.Bounds.Height + 8
-		if canvas.Hovered() == item.id || canvas.Focused() == item.id {
+		hovered, focused := canvas.Hovered(), canvas.Focused()
+		if hovered == item.id || focused == item.id || !item.action.IsZero() && (hovered == item.action || focused == item.action) {
 			notices.queue.Pause(item.id, now)
 		} else {
 			notices.queue.Resume(item.id, now)

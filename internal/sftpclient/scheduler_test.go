@@ -63,11 +63,17 @@ func (file *gateFile) Read(destination []byte) (int, error) {
 	}
 	return count, nil
 }
-func (file *gateFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
-func (file *gateFile) Seek(int64, int) (int64, error) { return 0, nil }
-func (file *gateFile) Close() error                   { return nil }
-func (file *gateFile) Sync() error                    { return nil }
-func (file *gateFile) Truncate(int64) error           { return nil }
+func (file *gateFile) Write([]byte) (int, error) { return 0, os.ErrPermission }
+func (file *gateFile) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekStart {
+		file.sent = int(offset / chunk)
+		return offset, nil
+	}
+	return int64(file.sent * chunk), nil
+}
+func (file *gateFile) Close() error         { return nil }
+func (file *gateFile) Sync() error          { return nil }
+func (file *gateFile) Truncate(int64) error { return nil }
 func (file *gateFile) Stat() (os.FileInfo, error) {
 	return fakeInfo{name: file.name, size: int64(file.remote.chunks * chunk), mode: 0o600}, nil
 }
@@ -282,31 +288,79 @@ func TestCanceledQueuedTaskCanRetryOrBeForgottenImmediately(t *testing.T) {
 	}
 }
 
-func TestFullQueueDoesNotForgetACancelUntilItsCopySettles(t *testing.T) {
+func TestRetryEntersTheTailOfTheQueue(t *testing.T) {
+	remote := newGateRemote(1, "retry", "running", "waiting")
+	worker := NewWorker(func() (Remote, error) { return remote, nil }, nil)
+	defer func() { worker.Close(); <-worker.Done() }()
+	worker.SetParallel(1)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "retry"), []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(name string) uint64 {
+		t.Helper()
+		id, ok := worker.QueueDownload("/"+name, filepath.Join(dir, name), false, ExistingFail)
+		if !ok {
+			t.Fatalf("%s did not queue", name)
+		}
+		return id
+	}
+	retry := queue("retry")
+	if result := waitResult(t, worker); result.TransferID != retry || !errors.Is(result.Err, ErrDestinationExists) {
+		t.Fatalf("first attempt: %+v", result)
+	}
+	running, waiting := queue("running"), queue("waiting")
+	if !worker.Retry(retry, ExistingReplace) {
+		t.Fatal("retry was rejected")
+	}
+	if again, ahead := snapshotOf(worker, retry), snapshotOf(worker, waiting); again.State != TransferQueued || ahead.State != TransferQueued || again.QueueOrder <= ahead.QueueOrder {
+		t.Fatalf("retry did not queue behind waiting: retry=%+v waiting=%+v", again, ahead)
+	}
+	remote.release("running", 1)
+	if result := waitResult(t, worker); result.TransferID != running || result.Err != nil {
+		t.Fatalf("running: %+v", result)
+	}
+	waitFor(t, "older waiting job to run before the retry", func() bool {
+		return snapshotOf(worker, waiting).State == TransferRunning
+	})
+	if snapshotOf(worker, retry).State != TransferQueued {
+		t.Fatal("retry got the slot before the older waiting job")
+	}
+	remote.release("waiting", 1)
+	remote.release("retry", 1)
+	for _, id := range []uint64{waiting, retry} {
+		if result := waitResult(t, worker); result.TransferID != id || result.Err != nil {
+			t.Fatalf("job %d result: %+v", id, result)
+		}
+	}
+}
+
+func TestACancelIsNotForgottenUntilItsCopySettles(t *testing.T) {
 	remote := newGateRemote(1, "a", "b")
 	worker := NewWorker(func() (Remote, error) { return remote, nil }, nil)
 	defer func() { worker.Close(); <-worker.Done() }()
 	dir := t.TempDir()
 	first, _ := worker.QueueDownload("/a", filepath.Join(dir, "a"), false, ExistingFail)
 	worker.QueueDownload("/b", filepath.Join(dir, "b"), false, ExistingFail)
-	for index := 2; index < maxQueuedRequests; index++ {
+	for index := 2; index < 2*maxQueuedRequests; index++ {
 		if _, ok := worker.QueueDownload("/a", filepath.Join(dir, fmt.Sprint(index)), false, ExistingFail); !ok {
-			t.Fatal("queue filled early")
+			t.Fatal("a download was rejected")
 		}
 	}
 	waitFor(t, "both copies blocked in reads", func() bool { return remote.reads.Load() >= 2 })
 	worker.CancelTransfer(first)
-	if _, ok := worker.QueueDownload("/a", filepath.Join(dir, "extra"), false, ExistingFail); ok {
-		t.Fatal("evicted a cancellation whose copy is still active")
+	if _, ok := worker.QueueDownload("/a", filepath.Join(dir, "extra"), false, ExistingFail); !ok {
+		t.Fatal("a download queued during a cancellation was rejected")
+	}
+	if worker.ForgetTransfer(first) {
+		t.Fatal("forgot a cancellation whose copy is still active")
 	}
 	if !worker.stopped(worker.snapshot(), first) {
-		t.Fatal("eviction forgot the cancellation signal")
+		t.Fatal("the cancellation signal was lost")
 	}
 	remote.release("a", 1)
 	if result := waitResult(t, worker); result.TransferID != first || !errors.Is(result.Err, ErrCanceled) {
 		t.Fatalf("result=%+v", result)
 	}
-	if _, ok := worker.QueueDownload("/a", filepath.Join(dir, "extra"), false, ExistingFail); !ok {
-		t.Fatal("settled history did not release capacity")
-	}
+	waitFor(t, "the canceled copy settles", func() bool { return worker.ForgetTransfer(first) })
 }

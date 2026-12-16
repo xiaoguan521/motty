@@ -5,87 +5,83 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"motty/internal/systemid"
 )
 
-// RemoteSystem is the operating system reported by an authenticated SSH host:
-// a distribution where /etc/os-release names one this client has a badge for, and
-// otherwise just its family. Unknown keeps rendering and persistence honest when
-// the server refuses command sessions or does not expose enough information.
-type RemoteSystem uint8
+// RemoteSystem is systemid.System under the name the connection code uses: the
+// operating system reported by an SSH host. The naming and classification
+// tables live in systemid, shared with a local terminal.
+type RemoteSystem = systemid.System
 
 const (
-	SystemUnknown RemoteSystem = iota
-	SystemLinux
-	SystemUbuntu
-	SystemWindows
-	SystemDarwin
-	SystemDebian
-	SystemFedora
-	SystemAlpine
-	SystemArch
-	SystemCentOS
-	SystemRedHat
-	SystemRocky
-	SystemAlma
-	SystemOpenSUSE
-	SystemKali
-	SystemMint
-	SystemRaspberryPi
-	SystemFreeBSD
-	SystemNixOS
-	SystemGentoo
-	SystemManjaro
+	SystemUnknown           = systemid.Unknown
+	SystemLinux             = systemid.Linux
+	SystemUbuntu            = systemid.Ubuntu
+	SystemWindows           = systemid.Windows
+	SystemDarwin            = systemid.Darwin
+	SystemDebian            = systemid.Debian
+	SystemFedora            = systemid.Fedora
+	SystemAlpine            = systemid.Alpine
+	SystemArch              = systemid.Arch
+	SystemCentOS            = systemid.CentOS
+	SystemRedHat            = systemid.RedHat
+	SystemRocky             = systemid.Rocky
+	SystemAlma              = systemid.Alma
+	SystemOpenSUSE          = systemid.OpenSUSE
+	SystemKali              = systemid.Kali
+	SystemMint              = systemid.Mint
+	SystemRaspberryPi       = systemid.RaspberryPi
+	SystemFreeBSD           = systemid.FreeBSD
+	SystemNixOS             = systemid.NixOS
+	SystemGentoo            = systemid.Gentoo
+	SystemManjaro           = systemid.Manjaro
+	SystemSynology          = systemid.Synology
+	SystemQNAP              = systemid.QNAP
+	SystemFnOS              = systemid.FnOS
+	SystemTrueNAS           = systemid.TrueNAS
+	SystemUnraid            = systemid.Unraid
+	SystemOpenMediaVault    = systemid.OpenMediaVault
+	SystemProxmox           = systemid.Proxmox
+	SystemOpenWrt           = systemid.OpenWrt
+	SystemDeepin            = systemid.Deepin
+	SystemUOS               = systemid.UOS
+	SystemKylin             = systemid.Kylin
+	SystemPopOS             = systemid.PopOS
+	SystemZorin             = systemid.Zorin
+	SystemElementary        = systemid.Elementary
+	SystemVoid              = systemid.Void
+	SystemSlackware         = systemid.Slackware
+	SystemAnolis            = systemid.Anolis
+	SystemOpenEuler         = systemid.OpenEuler
+	SystemTencentOS         = systemid.TencentOS
+	SystemAmazonLinux       = systemid.AmazonLinux
+	SystemAzureLinux        = systemid.AzureLinux
+	SystemOracleLinux       = systemid.OracleLinux
+	SystemAlibabaCloudLinux = systemid.AlibabaCloudLinux
+	SystemESXi              = systemid.ESXi
+	SystemAIX               = systemid.AIX
+	SystemDevuan            = systemid.Devuan
 )
-
-// systemNames is each system's persisted name. An /etc/os-release ID that has a
-// badge is the same word, except where the ID is not what people call the system.
-var systemNames = [...]string{
-	SystemLinux: "linux", SystemUbuntu: "ubuntu", SystemWindows: "windows", SystemDarwin: "darwin",
-	SystemDebian: "debian", SystemFedora: "fedora", SystemAlpine: "alpine", SystemArch: "arch",
-	SystemCentOS: "centos", SystemRedHat: "rhel", SystemRocky: "rocky", SystemAlma: "almalinux",
-	SystemOpenSUSE: "opensuse", SystemKali: "kali", SystemMint: "linuxmint", SystemRaspberryPi: "raspbian",
-	SystemFreeBSD: "freebsd", SystemNixOS: "nixos", SystemGentoo: "gentoo", SystemManjaro: "manjaro",
-}
-
-func (system RemoteSystem) String() string {
-	if int(system) < len(systemNames) {
-		return systemNames[system]
-	}
-	return ""
-}
-
-// IsLinux reports whether the system is a Linux distribution or Linux itself.
-func (system RemoteSystem) IsLinux() bool {
-	switch system {
-	case SystemUnknown, SystemWindows, SystemDarwin, SystemFreeBSD:
-		return false
-	}
-	return int(system) < len(systemNames)
-}
 
 // ParseRemoteSystem restores a persisted system.
 func ParseRemoteSystem(value string) RemoteSystem {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "macos" {
-		return SystemDarwin
-	}
-	for system := SystemLinux; int(system) < len(systemNames); system++ {
-		if systemNames[system] == value {
-			return system
-		}
-	}
-	return SystemUnknown
+	return systemid.Parse(value)
 }
 
-// osReleaseIDs maps an /etc/os-release ID to its system when the ID differs from
-// the persisted name or has variants.
-var osReleaseIDs = map[string]RemoteSystem{
-	"opensuse-leap": SystemOpenSUSE, "opensuse-tumbleweed": SystemOpenSUSE, "opensuse-slowroll": SystemOpenSUSE,
-	"rhel": SystemRedHat, "almalinux": SystemAlma, "rocky": SystemRocky, "raspbian": SystemRaspberryPi,
-	"linuxmint": SystemMint, "arch": SystemArch, "archarm": SystemArch,
-}
+// remoteSystemCommand prints the kernel name, the /etc/os-release ID where the
+// host has one, and a line for every marker file that exists. The marker list
+// comes from systemid so the two cannot drift apart.
+var remoteSystemCommand = remoteSystemProbe()
 
-const remoteSystemCommand = `printf 'kernel=%s\n' "$(uname -s 2>/dev/null)"; if [ -r /etc/os-release ]; then . /etc/os-release; printf 'id=%s\n' "$ID"; fi`
+func remoteSystemProbe() string {
+	var markers strings.Builder
+	for _, marker := range systemid.MarkerPaths() {
+		markers.WriteString(" " + marker)
+	}
+	return `printf 'kernel=%s\n' "$(uname -s 2>/dev/null)"; ` +
+		`if [ -r /etc/os-release ]; then . /etc/os-release; printf 'id=%s\n' "$ID"; fi; ` +
+		`for marker in` + markers.String() + `; do if [ -e "$marker" ]; then printf 'marker=%s\n' "$marker"; fi; done`
+}
 
 // standardImplementation reports whether the server's identification string
 // names an SSH implementation whose optional protocol behavior is safe to use
@@ -93,14 +89,137 @@ const remoteSystemCommand = `printf 'kernel=%s\n' "$(uname -s 2>/dev/null)"; if 
 // integration probes, which open a second session, and the locale environment
 // request. A gateway may answer any of those by ending the whole connection,
 // so an unrecognized banner only gets the pty and shell its menu needs.
-// Tailscale SSH is a full server of its own, not a menu gateway: it names
-// itself "Tailscale" and answers command channels like the servers above.
+// Tailscale SSH and OrbStack are full servers of their own, not menu gateways:
+// each names itself on the banner line and answers command channels like the
+// servers above. OrbStack's built-in SSH server serves all its Linux machines.
 func standardImplementation(banner string) bool {
 	banner = strings.ToLower(banner)
 	return strings.Contains(banner, "openssh") ||
 		strings.Contains(banner, "dropbear") ||
 		strings.Contains(banner, "libssh") ||
-		strings.Contains(banner, "tailscale")
+		strings.Contains(banner, "tailscale") ||
+		strings.Contains(banner, "orbstack")
+}
+
+// deviceSoftware names the SSH servers of network devices, as they identify
+// themselves after "SSH-2.0-" up to the version: Cisco IOS and ASA, Huawei
+// VRP, H3C and HPE Comware (and the VRP-based releases before it), MikroTik
+// RouterOS and Ruijie RGOS. Each one serves its vendor's command line, never
+// a shell. A device that names a general server (Junos and Arista serve
+// OpenSSH) or hides its name is only known by the host's own setting.
+var deviceSoftware = [...]string{"cisco", "huawei", "h3c", "comware", "vrp", "rosssh", "rgos"}
+
+// DeviceSoftware returns the software token a server's identification string
+// names: the part after "SSH-2.0-" up to the first "-", "_" or space. It is
+// how a network device's own SSH server is recognized, and which vendor's
+// command line a device console will speak.
+func DeviceSoftware(banner string) (string, bool) {
+	_, software, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(banner), "SSH-"), "-")
+	if !ok {
+		return "", false
+	}
+	if cut := strings.IndexAny(software, "-_ "); cut >= 0 {
+		software = software[:cut]
+	}
+	if software == "" {
+		return "", false
+	}
+	return software, true
+}
+
+// DeviceBanner reports whether the server's identification string names a
+// network device's own SSH server.
+func DeviceBanner(banner string) bool {
+	software, ok := DeviceSoftware(banner)
+	if !ok {
+		return false
+	}
+	for _, name := range deviceSoftware {
+		if strings.EqualFold(software, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// singleChannelSoftware names bastion SSH servers known to tear down the active
+// interactive shell when a second session channel is opened on the same TCP
+// connection.
+var singleChannelSoftware = [...]string{"bhostssh", "term-sshd", "cloudbility", "cloudlinker"}
+
+// gatewaySoftware names SSH bastion/proxy implementations that multiplex
+// channels (such as JumpServer KoKo and Teleport) and may accept an exec
+// channel only to print an interactive menu or stall waiting for user input.
+var gatewaySoftware = [...]string{"jumpserver", "koko", "teleport", "warpgate", "sshportal", "bastion", "osmssh"}
+
+// ptyShellSoftware names direct-session bastion proxies (such as OsmSSH) whose
+// banner is not a standard OS SSH server—so optional env requests and
+// auxiliary exec probes are withheld—yet whose PTY runs the target host's login
+// shell directly and accepts the self-contained POSIX directory hook.
+var ptyShellSoftware = [...]string{"osmssh"}
+
+func bannerSoftwareVersion(banner string) (string, bool) {
+	_, software, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(banner), "SSH-"), "-")
+	if !ok {
+		return "", false
+	}
+	if cut := strings.IndexByte(software, ' '); cut >= 0 {
+		software = software[:cut]
+	}
+	return software, software != ""
+}
+
+func hasSoftwareToken(software, token string) bool {
+	if strings.EqualFold(software, token) {
+		return true
+	}
+	if len(software) > len(token) && strings.EqualFold(software[:len(token)], token) {
+		sep := software[len(token)]
+		return sep == '-' || sep == '_' || sep == '.'
+	}
+	return false
+}
+
+func bannerHasSoftware(banner string, tokens []string) bool {
+	software, ok := bannerSoftwareVersion(banner)
+	if !ok {
+		return false
+	}
+	for _, token := range tokens {
+		if hasSoftwareToken(software, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func singleChannelBanner(banner string) bool {
+	return bannerHasSoftware(banner, singleChannelSoftware[:])
+}
+
+func ptyShellImplementation(banner string) bool {
+	return standardImplementation(banner) || bannerHasSoftware(banner, ptyShellSoftware[:])
+}
+
+// InteractiveOnlyBanner reports whether the server's identification string
+// names a network device CLI or a single-channel bastion that cannot safely
+// accept auxiliary exec channels beside the interactive shell.
+func InteractiveOnlyBanner(banner string) bool {
+	return DeviceBanner(banner) || singleChannelBanner(banner)
+}
+
+// GatewayBanner reports whether the server's identification string names an SSH
+// bastion or access proxy (including Go's default SSH-2.0-Go banner used by
+// JumpServer KoKo) rather than a host OS SSH daemon.
+func GatewayBanner(banner string) bool {
+	software, ok := bannerSoftwareVersion(banner)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(software, "go") {
+		return true
+	}
+	return bannerHasSoftware(banner, gatewaySoftware[:])
 }
 
 // classifyBanner is what the server's identification string alone says. A
@@ -124,9 +243,10 @@ func classifyBanner(banner string) RemoteSystem {
 }
 
 // classifyProbe reads the output of remoteSystemCommand: the kernel name and,
-// where the host has one, the /etc/os-release ID.
+// where the host has one, the /etc/os-release ID, plus a line per marker file.
 func classifyProbe(output string) RemoteSystem {
 	var kernel, id string
+	var markers []string
 	for _, line := range strings.Split(output, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
@@ -134,55 +254,108 @@ func classifyProbe(output string) RemoteSystem {
 		}
 		switch key {
 		case "kernel":
-			kernel = strings.ToLower(strings.TrimSpace(value))
+			kernel = value
 		case "id":
-			id = strings.ToLower(strings.Trim(strings.TrimSpace(value), `"'`))
+			id = value
+		case "marker":
+			markers = append(markers, value)
 		}
 	}
-	switch {
-	case strings.HasPrefix(kernel, "darwin"):
-		return SystemDarwin
-	case strings.HasPrefix(kernel, "freebsd"):
-		return SystemFreeBSD
-	case strings.Contains(kernel, "mingw"), strings.Contains(kernel, "cygwin"), strings.Contains(kernel, "msys"), strings.Contains(kernel, "windows"):
-		return SystemWindows
-	}
-	if id != "" {
-		if system, ok := osReleaseIDs[id]; ok {
-			return system
-		}
-		if system := ParseRemoteSystem(id); system != SystemUnknown && system.IsLinux() {
-			return system
-		}
-	}
-	if strings.HasPrefix(kernel, "linux") {
-		return SystemLinux
-	}
-	return SystemUnknown
+	return systemid.Classify(kernel, id, markers)
 }
 
+// remoteSystemProbeTimeout bounds the probe. A host that has not answered by
+// then keeps the banner's guess and is left alone: closing a session whose
+// command is still running can end the whole connection on a minimal server
+// such as dropbear, and with it any shell beside it.
+const remoteSystemProbeTimeout = 1500 * time.Millisecond
+
+// maxProbeOutput bounds what the probe keeps. The command prints a few hundred
+// bytes; a host that keeps writing after the probe gave up must not be able to
+// grow the client's memory for as long as the connection stays open.
+const maxProbeOutput = 4 << 10
+
+// probeOutput keeps the first maxProbeOutput bytes the probe writes and drops
+// the rest. Reporting the dropped bytes as written keeps the channel's copy
+// loop moving instead of blocking on a full pipe.
+type probeOutput struct {
+	buf []byte
+}
+
+func (output *probeOutput) Write(p []byte) (int, error) {
+	if room := maxProbeOutput - len(output.buf); room > 0 {
+		output.buf = append(output.buf, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+func (output *probeOutput) Bytes() []byte { return output.buf }
+
 // detectRemoteSystem asks the host what it is when the banner could not say, or
-// said only a Linux distribution that a derivative may share. The answer is the
-// banner's guess when the host refuses a command session.
-func detectRemoteSystem(client *ssh.Client, banner string) RemoteSystem {
+// said only a Linux distribution that a derivative may share. The second result
+// reports whether the host answered: when it refuses a command session, or says
+// no more than Linux, the result is still the banner's guess.
+//
+// The command session is never closed from here: a session closed while its
+// command still runs can end the whole connection on a minimal server such as
+// dropbear. One that has not answered by the timeout is left to the connection.
+func (conn *Conn) detectRemoteSystem(client *ssh.Client, banner string) (RemoteSystem, bool) {
 	guess := classifyBanner(banner)
 	if guess == SystemWindows || guess == SystemDarwin || guess == SystemFreeBSD {
-		return guess
+		return guess, true
 	}
+	// An interactive shell owns the first session on a terminal connection: its
+	// login message is delivered there and nowhere else, so this probe must not
+	// take that place (ADR 0025).
+	conn.waitPrimaryShell()
+	if conn.commandSessionsDisabled() {
+		return guess, false
+	}
+	probes := conn.probeState()
+	probes.begin()
 	session, err := client.NewSession()
 	if err != nil {
-		return guess
+		conn.endProbeCommand(probeOutcome(nil, conn.ctx, classifyCommandSessionError(err)))
+		return guess, false
 	}
-	timer := time.AfterFunc(1500*time.Millisecond, func() { _ = session.Close() })
-	output, err := session.Output(remoteSystemCommand)
-	if !timer.Stop() || err != nil {
-		return guess
+	type answer struct {
+		output []byte
+		err    error
 	}
-	system := classifyProbe(string(output))
+	answered := make(chan answer, 1)
+	// The session is left to the connection when it outlives the timeout, so its
+	// output has to be bounded from the start: Output would hand it a buffer that
+	// grows for the rest of the connection.
+	probeOut := &probeOutput{}
+	session.Stdout = probeOut
+	go func() {
+		err := session.Run(remoteSystemCommand)
+		answered <- answer{probeOut.Bytes(), classifyCommandStartError(remoteSystemCommand, err)}
+	}()
+	timer := time.NewTimer(remoteSystemProbeTimeout)
+	defer timer.Stop()
+	var probe answer
+	select {
+	case probe = <-answered:
+		conn.endProbeCommand(probeOutcome(nil, conn.ctx, probe.err))
+	case <-timer.C:
+		// The channel is left to the server and released with the connection.
+		conn.endProbeCommand(nil, false)
+		conn.addCloser(session)
+		return guess, false
+	case <-conn.ctx.Done():
+		conn.endProbeCommand(nil, false)
+		conn.addCloser(session)
+		return guess, false
+	}
+	if probe.err != nil {
+		return guess, false
+	}
+	system := classifyProbe(string(probe.output))
 	if system == SystemUnknown || system == SystemLinux && guess.IsLinux() {
 		// A derivative with no badge of its own (Pop!_OS, Zorin) keeps the family
 		// its banner named rather than falling back to plain Linux.
-		return guess
+		return guess, false
 	}
-	return system
+	return system, true
 }

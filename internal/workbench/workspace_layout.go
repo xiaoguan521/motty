@@ -42,16 +42,28 @@ func (state *State) Panes(dst []Pane) []Pane {
 	if layout == nil || layout.Root() == 0 {
 		return dst
 	}
-	return state.appendWorkspacePanes(dst, workspaceID, layout, layout.Root(), FractionBounds{Width: 1, Height: 1})
+	// Keep every leaf in reading order. Only the visible subtree starts
+	// with non-empty bounds, so other tabs have no paint or hit targets.
+	root := state.workspaceViewRoot(workspaceID, layout, state.deck.ActivePane(workspaceID))
+	return state.appendWorkspacePanes(dst, workspaceID, layout, layout.Root(), root, FractionBounds{})
 }
 
-// PaneSplits appends active-workspace divider targets in deterministic order.
+// workspaceViewRoot is the subtree that fills the content area for a pane.
+func (state *State) workspaceViewRoot(id layoutcore.WorkspaceID, layout *layoutcore.Layout, pane layoutcore.PaneID) layoutcore.NodeID {
+	if state.workspaceTabbed(id) {
+		return layout.TabRoot(layoutcore.SessionID(pane))
+	}
+	return layout.Root()
+}
+
+// PaneSplits appends the dividers of the visible subtree in visual order.
 func (state *State) PaneSplits(dst []PaneSplit) []PaneSplit {
-	_, layout := state.activeWorkspaceLayout()
-	if layout == nil || layout.Root() == 0 {
+	workspaceID, layout := state.activeWorkspaceLayout()
+	if layout == nil || layout.Root() == 0 || state.deck.PaneMaximized(workspaceID) {
 		return dst
 	}
-	return state.appendWorkspaceSplits(dst, layout, layout.Root(), FractionBounds{Width: 1, Height: 1})
+	root := state.workspaceViewRoot(workspaceID, layout, state.deck.ActivePane(workspaceID))
+	return state.appendWorkspaceSplits(dst, layout, root, FractionBounds{Width: 1, Height: 1})
 }
 
 // SplitPane moves an existing session pane beside another existing session.
@@ -72,7 +84,7 @@ func (state *State) SplitPane(target, session uint32, axis layoutcore.Axis, plac
 		return err
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	return nil
 }
@@ -94,7 +106,7 @@ func (state *State) MovePane(session, target uint32, axis layoutcore.Axis, ratio
 		return err
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	return nil
 }
@@ -170,34 +182,117 @@ func (state *State) ActivatePane(session uint32) bool {
 	return true
 }
 
+// restoreEmptyPaneActive finds an empty pane (SessionID==0) in the active
+// workspace and activates it. Called after the host-editor modal closes so
+// the New-Tab-Page paint returns instead of only a small "New tab" label.
+func (state *State) restoreEmptyPaneActive() {
+	workspace := state.deck.ActiveWorkspace()
+	if workspace == 0 {
+		return
+	}
+	var scratch [layoutcore.MaxPanes]layoutcore.Pane
+	for _, p := range state.deck.Panes(workspace, scratch[:0]) {
+		if p.SessionID == 0 {
+			state.deck.ActivatePane(workspace, p.ID)
+			state.syncActiveSession()
+			return
+		}
+	}
+}
+
+// restoreAfterHostDialog closes the host-edit modal and restores whatever was
+// open underneath it: a prompt that waited for the dialog, then the connect
+// picker (command palette in connect mode), or nothing.
+func (state *State) restoreAfterHostDialog() {
+	if state.adoptNewProxyHost() {
+		return
+	}
+	state.modal = modalNone
+	// A prompt that arrived while the dialog was up could not open; it takes
+	// precedence over the picker, which the answer may well replace.
+	state.showNextPrompt()
+	if state.modal == modalNone && state.commandPalette.connect {
+		// Came from the new-tab connect picker: rebuild it so edited/added
+		// hosts show up (refreshCommandPalette caches on search query). The
+		// empty pane the picker was opened on stays active so the New-Tab page
+		// still paints underneath it.
+		state.modal = modalCommandPalette
+		state.rebuildCommandPalette()
+		state.restoreEmptyPaneActive()
+	}
+}
+
 func (state *State) activatePane(workspaceID layoutcore.WorkspaceID, paneID layoutcore.PaneID) bool {
 	previous := state.deck.ActivePane(workspaceID)
+	previousSession := state.activeSessionID
 	if !state.deck.ActivatePane(workspaceID, paneID) {
 		return false
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	if previous != paneID {
 		// The candidate list belongs to the terminal that opened it.
 		state.closeCompletionList()
+		// So does find mode: the bar belongs to one pane, and a search left open
+		// on a pane that lost focus would reappear on a session the user is no
+		// longer searching.
+		state.closePaneFind(workspaceID, previous)
 	}
 	if previous != paneID && state.viewport.Width > 0 && state.viewport.Height > 0 {
 		state.fitWorkspaceTerminals(workspaceID)
 		state.fitSFTP(state.viewport)
 	}
+	state.refreshActivatedFiles(previousSession)
 	return true
 }
 
 func (state *State) activateWorkspace(id layoutcore.WorkspaceID) bool {
+	previousSession := state.activeSessionID
 	if !state.deck.ActivateWorkspace(id) {
 		return false
 	}
+	state.workspaceHeaderMenu = workspaceHeaderMenuNone
+	state.workspaceCardDrag = workspaceCardDrag{}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	state.closeCompletionList()
+	if state.viewport.Width > 0 && state.viewport.Height > 0 {
+		state.reconcileWorkspacePanels(state.viewport, 0)
+		state.fitWorkspaceTerminals(id)
+		state.fitSFTP(state.viewport)
+	}
+	state.refreshActivatedFiles(previousSession)
+	state.requestActiveWorkspaceFocus()
 	return true
+}
+
+// requestActiveWorkspaceFocus returns keyboard focus to the active workspace's
+// terminal or remote desktop after activating a workspace tab. Switching to
+// another tab mounts a new terminal control that auto-focuses, whereas clicking
+// the already-active tab moves focus to the tab hit without remounting the
+// terminal; requesting focus here keeps both paths consistent.
+func (state *State) requestActiveWorkspaceFocus() {
+	if state.tabInlineActive() {
+		return
+	}
+	session, ok := state.sessionByIDPointer(state.activeSessionID)
+	if !ok || session.restored || state.showsProgress(session) {
+		return
+	}
+	if session.term != nil && session.term.find.open {
+		return
+	}
+	if focus := state.activeTerminalFocusHit(); !focus.IsZero() {
+		state.pendingFocus = focus
+	}
+}
+
+// leaveTerminalSection stops broadcasting when the terminal page is left by a
+// path that changes the section directly.
+func (state *State) leaveTerminalSection() {
+	state.clearBroadcast()
 }
 
 // cycleWorkspace moves to the tab delta places along the tab bar, wrapping at
@@ -230,27 +325,142 @@ func (state *State) activateTab(index int) bool {
 
 func (state *State) syncActiveSession() {
 	workspaceID := state.deck.ActiveWorkspace()
+	if state.noteSidebarWorkspace != workspaceID {
+		if v := state.noteSidebars[state.noteSidebarWorkspace]; v != nil {
+			v.stopCapture()
+			state.noteSidebarFocusBack = v.open
+			v.content.query.Unmark()
+		}
+		state.noteSidebarWorkspace = workspaceID
+	}
 	paneID := state.deck.ActivePane(workspaceID)
+	state.syncCachedWorkspacePane(workspaceID, paneID)
 	pane, ok := state.deck.Pane(workspaceID, paneID)
 	if !ok {
 		state.activeSessionID = 0
+		state.syncDetachedModules()
+		state.syncTerminalFocus()
 		return
 	}
+	previous := state.activeSessionID
 	state.activeSessionID = uint32(pane.SessionID)
 	state.ensureContextSFTP()
+	if previous != state.activeSessionID {
+		state.muxTerminalSwitched()
+	}
+	state.syncDetachedModules()
+	state.syncTerminalFocus()
+}
+
+// syncCachedWorkspacePane keeps the tab strip's workspace snapshots aligned
+// with the deck. Pane activation already repaints, but without this update tab
+// labels and system badges keep reading the pane that was active when the tab
+// list was last rebuilt.
+func (state *State) syncCachedWorkspacePane(workspaceID layoutcore.WorkspaceID, paneID layoutcore.PaneID) {
+	for index := range state.workspaceTabs {
+		if state.workspaceTabs[index].ID == workspaceID {
+			state.workspaceTabs[index].ActivePane = paneID
+			return
+		}
+	}
 }
 
 // ensureContextSFTP opens the file list for the session the files panel follows
 // when the panel is up but has no list yet: after a restart that reconnected the
 // session, or after moving to a session that was connected without it.
 func (state *State) ensureContextSFTP() {
+	if !state.sidePanelDetached(sidePanelFiles) {
+		context, ok := state.deck.Context(state.deck.ActiveWorkspace())
+		if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+			return
+		}
+	}
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok {
+		if view := session.files; view == nil || !view.local && view.worker == nil {
+			state.openSFTP(session) // a session that is not connected is left alone
+		}
+	}
+}
+
+// refreshReturnedLocalFiles reads the folder of a local files panel again as
+// the workspace comes back from another page. Nothing watches that folder, so
+// what changed on disk while the panel was hidden shows up here once, on the
+// way back, the way the remote side reads its folder again when it reattaches
+// its worker. It must not run from syncActiveSession: that runs on every paint.
+func (state *State) refreshReturnedLocalFiles() {
 	context, ok := state.deck.Context(state.deck.ActiveWorkspace())
 	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
 		return
 	}
-	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.files == nil {
-		state.openSFTP(session) // a session that is not connected is left alone
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.files != nil && session.files.local {
+		_ = state.refreshLocalDirectory(session.files)
 	}
+}
+
+// refreshActivatedFiles re-reads the folder of the files panel that starts
+// following another terminal, as a tab or pane switch brings it back on
+// screen. The panel was hidden while the other terminal was in front, so the
+// rows it kept may name files the server, or this computer, no longer has. As
+// on window activation, the shown rows, the selection and the scroll position
+// stay until the newer listing lands. A switch that leaves the same terminal in
+// front refreshes nothing, and so does one that lands on another page or on a
+// panel an interaction owns.
+func (state *State) refreshActivatedFiles(previousSession uint32) {
+	if state.activeSection != sectionTerminal || state.modal != modalNone {
+		return
+	}
+	if previousSession == state.activeSessionID {
+		return
+	}
+	context, ok := state.deck.Context(state.deck.ActiveWorkspace())
+	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+		return
+	}
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok {
+		state.refreshShownFiles(session)
+	}
+}
+
+// refreshShownFiles reads again the side of the docked panel that is on screen.
+func (state *State) refreshShownFiles(session *Session) {
+	view := session.files
+	if view == nil {
+		return
+	}
+	if view.local {
+		if state.canRefreshShownLocalFiles(session, view) {
+			_ = state.refreshLocalDirectory(view)
+		}
+		return
+	}
+	if state.canRefreshDockedSFTPView(session, view) {
+		state.refreshSFTPDirectory(view, view.path)
+	}
+}
+
+// ensureSessionContextSFTP opens the file list for session when its workspace
+// has the files panel open. This allows background tabs with an open file panel
+// to load SFTP in the background upon connection instead of waiting for tab activation.
+func (state *State) ensureSessionContextSFTP(session *Session) {
+	if session == nil {
+		return
+	}
+	if view := session.files; view != nil && (view.local || view.worker != nil) {
+		return
+	}
+	if session.ID == state.activeSessionID {
+		state.ensureContextSFTP()
+		return
+	}
+	workspaceID, _, ok := state.deck.PaneForSession(layoutcore.SessionID(session.ID))
+	if !ok {
+		return
+	}
+	context, ok := state.deck.Context(workspaceID)
+	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+		return
+	}
+	state.openSFTP(session)
 }
 
 func (state *State) activeWorkspaceLayout() (layoutcore.WorkspaceID, *layoutcore.Layout) {
@@ -302,22 +512,32 @@ func (state *State) ensureWorkspaceDeck() {
 	state.syncActiveSession()
 }
 
-func (state *State) appendWorkspacePanes(dst []Pane, workspaceID layoutcore.WorkspaceID, layout *layoutcore.Layout, id layoutcore.NodeID, bounds FractionBounds) []Pane {
+func (state *State) appendWorkspacePanes(dst []Pane, workspaceID layoutcore.WorkspaceID, layout *layoutcore.Layout, id, visible layoutcore.NodeID, bounds FractionBounds) []Pane {
 	node, ok := layout.Node(id)
 	if !ok {
 		return dst
 	}
+	if id == visible {
+		bounds = FractionBounds{Width: 1, Height: 1}
+	}
 	if node.Kind == layoutcore.KindLeaf {
 		paneID := layoutcore.PaneID(node.Session)
 		pane, _ := state.deck.Pane(workspaceID, paneID)
+		active := paneID == state.deck.ActivePane(workspaceID)
+		if state.deck.PaneMaximized(workspaceID) {
+			bounds = FractionBounds{}
+			if active {
+				bounds = FractionBounds{Width: 1, Height: 1}
+			}
+		}
 		return append(dst, Pane{
 			ID: paneID, SessionID: uint32(pane.SessionID), Bounds: bounds,
-			Active: paneID == state.deck.ActivePane(workspaceID),
+			Active: active,
 		})
 	}
 	first, second := splitFractionBounds(bounds, node.Axis, node.Ratio)
-	dst = state.appendWorkspacePanes(dst, workspaceID, layout, node.First, first)
-	return state.appendWorkspacePanes(dst, workspaceID, layout, node.Second, second)
+	dst = state.appendWorkspacePanes(dst, workspaceID, layout, node.First, visible, first)
+	return state.appendWorkspacePanes(dst, workspaceID, layout, node.Second, visible, second)
 }
 
 func (state *State) appendWorkspaceSplits(dst []PaneSplit, layout *layoutcore.Layout, id layoutcore.NodeID, bounds FractionBounds) []PaneSplit {
@@ -423,13 +643,14 @@ func (state *State) restoreWorkspaceDeck(saved *layoutcore.DeckDTO, sourceSessio
 				pane.SessionID = layoutcore.SessionID(sourceSessions[index])
 			}
 		}
-		if deck, err := layoutcore.RestoreDeck(dto); err == nil {
+		if deck, err := layoutcore.RestoreDeckLimit(dto, state.workspacePanes()); err == nil {
 			state.deck = deck
 			for _, workspace := range state.deck.Workspaces(nil) {
 				panes := state.deck.Panes(workspace.ID, nil)
 				if len(panes) == 1 {
 					if session, ok := state.sessionByIDPointer(uint32(panes[0].SessionID)); ok {
 						state.renameSession(session, workspace.Title)
+						session.customTitle = session.customTitle || workspace.Named
 					}
 				}
 				state.initializeSFTPPanel(workspace.ID, true)
@@ -439,5 +660,6 @@ func (state *State) restoreWorkspaceDeck(saved *layoutcore.DeckDTO, sourceSessio
 		}
 	}
 	state.deck = layoutcore.Deck{}
+	state.deck.SetPaneLimit(state.workspacePanes())
 	state.ensureWorkspaceDeck()
 }

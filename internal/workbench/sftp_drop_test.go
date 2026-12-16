@@ -1,221 +1,166 @@
 package workbench
 
 import (
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/vivaui/viva/components"
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
+	"motty/internal/i18n"
 	"motty/internal/sftpclient"
 )
 
-func dropFixture(t *testing.T) (*State, *Session, *workbenchSFTPRemote, ui.Rect, []string) {
-	t.Helper()
-	state, session, _, remote := openTestSFTP(t)
-	var canvas ui.Canvas
-	state.Paint(&canvas, ui.Size{Width: 1400, Height: 900})
-	panel := state.contextRect
-	if panel.Width == 0 {
-		t.Fatal("the paint reported no files panel")
+func TestDropOnLocalSideCopiesIntoFolderRowWithoutUploading(t *testing.T) {
+	state, session, _, _ := openTestSFTP(t)
+	source := localFixture(t)
+	paths := []string{filepath.Join(source, "report.txt"), filepath.Join(source, "photos")}
+	dir := localFixture(t)
+	if err := os.Mkdir(filepath.Join(dir, "archive"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	file := filepath.Join(dir, "dropped.txt")
-	folder := filepath.Join(dir, "tree")
-	os.WriteFile(file, []byte("dropped"), 0o644)
-	os.Mkdir(folder, 0o755)
-	os.WriteFile(filepath.Join(folder, "leaf.txt"), []byte("leaf"), 0o644)
-	return state, session, remote, panel, []string{file, folder}
-}
-
-func waitTransfersDone(t *testing.T, state *State, session *Session, count int) {
-	t.Helper()
-	waitSFTP(t, state, session, func(view *sftpView) bool {
-		if len(view.transfers) != count {
-			return false
-		}
-		for _, transfer := range view.transfers {
-			if transfer.State != sftpclient.TransferCompleted {
-				return false
+	view := openLocalPane(t, state, session, dir)
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	panel := state.contextRect
+	row := 1
+	if view.lfolder.rows[row].entry.Name != "photos" {
+		t.Fatal("missing local folder row")
+	}
+	event := gfx.FileDropEvent{
+		Phase: gfx.FileDropOver, X: panel.X + 40, Y: panel.Y + 60, Paths: paths,
+		Target: sftpListRowID(t, &view.lfolder, row),
+	}
+	if result := state.FileDrop(event); !result.Handled || !view.dropping || view.dropRow != row {
+		t.Fatalf("local folder hover: %+v, row %d", result, view.dropRow)
+	}
+	event.Phase = gfx.FileDropDrop
+	if result := state.FileDrop(event); !result.Handled || view.dropping || len(view.transfers) != 0 {
+		t.Fatalf("local folder drop: %+v, transfers %v", result, view.transfers)
+	}
+	waitSFTP(t, state, session, func(v *sftpView) bool { return !v.localBusy })
+	for _, root := range []string{filepath.Dir(paths[0]), filepath.Join(dir, "photos")} {
+		for name, want := range map[string]string{"report.txt": "local report", "photos/a.jpg": "jpg"} {
+			if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+				t.Fatalf("%s in %s = %q, %v", name, root, got, err)
 			}
 		}
-		return true
-	})
-}
-
-func TestDroppedFilesUploadIntoTheFolderShown(t *testing.T) {
-	state, session, remote, panel, paths := dropFixture(t)
-	at := ui.FileDropEvent{X: panel.X + panel.Width/2, Y: panel.Y + panel.Height - 40, Paths: paths}
-	at.Phase = ui.FileDropOver
-	if result := state.FileDrop(at); !result.Handled || !session.files.dropping {
-		t.Fatalf("hover result %+v, dropping %v", result, session.files.dropping)
-	}
-	at.Phase = ui.FileDropDrop
-	if result := state.FileDrop(at); !result.Handled {
-		t.Fatalf("drop result %+v", result)
-	}
-	if session.files.dropping {
-		t.Fatal("the drop target highlight stayed after the drop")
-	}
-	waitTransfersDone(t, state, session, 2)
-	remote.mu.Lock()
-	file, leaf := string(remote.files["/home/test/dropped.txt"]), string(remote.files["/home/test/tree/leaf.txt"])
-	remote.mu.Unlock()
-	if file != "dropped" || leaf != "leaf" {
-		t.Fatalf("remote has file %q, leaf %q", file, leaf)
 	}
 }
 
-func TestDroppedFilesOnAFolderRowGoIntoThatFolder(t *testing.T) {
-	state, session, remote, panel, paths := dropFixture(t)
-	row := -1
-	for index, candidate := range session.files.rows {
-		if candidate.entry.Name == "docs" {
-			row = index
+func TestLocalDropRejectsRecursiveCopiesAndExistingFolders(t *testing.T) {
+	dir := localFixture(t)
+	photos := filepath.Join(dir, "photos")
+	for _, target := range []string{dir, photos} {
+		if err := copyDroppedPath(dir, target); !errors.Is(err, errLocalCopyInside) {
+			t.Fatalf("copy into %q: %v", target, err)
 		}
 	}
-	if row < 0 {
-		t.Fatal("no docs row")
+	other := localFixture(t)
+	if err := copyDroppedPath(photos, other); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copy into existing folder: %v", err)
 	}
-	event := ui.FileDropEvent{
-		X: panel.X + 40, Y: panel.Y + 60, Paths: paths[:1],
-		Target: contextID(hitSFTPEntryList.At(row - session.files.first)),
-	}
-	event.Phase = ui.FileDropOver
-	state.FileDrop(event)
-	if session.files.dropRow != row {
-		t.Fatalf("hover row %d, want %d", session.files.dropRow, row)
-	}
-	event.Phase = ui.FileDropDrop
-	state.FileDrop(event)
-	waitTransfersDone(t, state, session, 1)
-	remote.mu.Lock()
-	_, there := remote.files["/home/test/docs/dropped.txt"]
-	remote.mu.Unlock()
-	if !there {
-		t.Fatal("the file did not arrive in docs")
+	if got, err := os.ReadFile(filepath.Join(other, "photos", "a.jpg")); err != nil || string(got) != "jpg" {
+		t.Fatalf("existing folder changed: %q, %v", got, err)
 	}
 }
 
-func TestDropIsRefusedOutsideThePanelAndLeaveClearsTheHighlight(t *testing.T) {
-	state, session, _, panel, paths := dropFixture(t)
-	outside := ui.FileDropEvent{X: panel.X - 50, Y: 4, Paths: paths}
-	outside.Phase = ui.FileDropOver
-	if result := state.FileDrop(outside); result.Handled {
-		t.Fatalf("the window bar accepted the hover: %+v", result)
+func TestLocalDropDoesNotFollowLinks(t *testing.T) {
+	dir := localFixture(t)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Join(dir, "photos"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
 	}
-	outside.Phase = ui.FileDropDrop
-	if result := state.FileDrop(outside); result.Handled || len(session.files.transfers) != 0 {
-		t.Fatalf("a drop outside the panel was taken: %+v, %d transfers", result, len(session.files.transfers))
+	if err := copyDroppedPath(dir, link); !errors.Is(err, errLocalCopyInside) {
+		t.Fatalf("copy into descendant via link: %v", err)
 	}
-
-	over := ui.FileDropEvent{X: panel.X + 40, Y: panel.Y + 60}
-	over.Phase = ui.FileDropOver
-	state.FileDrop(over)
-	if !session.files.dropping {
-		t.Fatal("hover over the panel did not show the target")
-	}
-	state.FileDrop(ui.FileDropEvent{Phase: ui.FileDropLeave})
-	if session.files.dropping {
-		t.Fatal("leaving did not clear the target")
+	if err := copyDroppedPath(link, t.TempDir()); !errors.Is(err, sftpclient.ErrSymbolicLink) {
+		t.Fatalf("copy of symlink: %v", err)
 	}
 }
 
-func TestDropOnTheLocalPaneIsRefused(t *testing.T) {
-	state, session, _, panel, paths := dropFixture(t)
-	state.Click(hitSFTPPaneToggle)
-	event := ui.FileDropEvent{X: panel.X + 40, Y: panel.Y + 60, Paths: paths}
-	event.Phase = ui.FileDropDrop
-	if result := state.FileDrop(event); result.Handled || len(session.files.transfers) != 0 {
-		t.Fatalf("the local pane took a drop: %+v", result)
+func TestLocalDropRollsBackNestedLinkAndAllowsRetry(t *testing.T) {
+	source, dir := localFixture(t), t.TempDir()
+	// WalkDir visits a.jpg before the link, so there is already a file to undo.
+	link := filepath.Join(source, "photos", "z-link")
+	if err := os.Symlink("a.jpg", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := copyDroppedPath(source, dir); !errors.Is(err, sftpclient.ErrSymbolicLink) {
+		t.Fatalf("nested link: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("destination after failed copy: %v, %v", entries, err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyDroppedPath(source, dir); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, filepath.Base(source), "photos", "a.jpg")); err != nil || string(got) != "jpg" {
+		t.Fatalf("retried copy: %q, %v", got, err)
 	}
 }
 
-func terminalPoint(panel ui.Rect) (float32, float32) {
-	if panel.X > 100 {
-		return panel.X - 50, panel.Y + 60
+func TestLocalDropRejectsSpecialFiles(t *testing.T) {
+	if info, err := os.Lstat(os.DevNull); err != nil || info.Mode()&os.ModeDevice == 0 || !filepath.IsLocal(filepath.Base(os.DevNull)) {
+		t.Skip("no null device in the filesystem")
 	}
-	return panel.X + panel.Width + 200, panel.Y + 60
-}
-
-func TestDroppedFilesOnTheTerminalUploadIntoTheShellsFolder(t *testing.T) {
-	state, session, remote, panel, paths := dropFixture(t)
-	session.term.screen.Write([]byte("\x1b]7;file:///home/test/docs\x07"))
-	x, y := terminalPoint(panel)
-	event := ui.FileDropEvent{X: x, Y: y, Paths: paths[:1]}
-	event.Phase = ui.FileDropOver
-	if result := state.FileDrop(event); !result.Handled || state.terminalDrop.directory != "/home/test/docs" {
-		t.Fatalf("hover result %+v, target %+v", result, state.terminalDrop)
-	}
-	var canvas ui.Canvas
-	state.Paint(&canvas, ui.Size{Width: 1400, Height: 900})
-	event.Phase = ui.FileDropDrop
-	if result := state.FileDrop(event); !result.Handled {
-		t.Fatalf("drop result %+v", result)
-	}
-	if state.terminalDrop.session != 0 {
-		t.Fatal("the terminal's drop target stayed after the drop")
-	}
-	if state.transfers.open {
-		t.Fatal("the transfer center opened over the terminal")
-	}
-	waitTransfersDone(t, state, session, 1)
-	remote.mu.Lock()
-	got := string(remote.files["/home/test/docs/dropped.txt"])
-	remote.mu.Unlock()
-	if got != "dropped" {
-		t.Fatalf("the shell's folder holds %q", got)
-	}
-	want := fmt.Sprintf(state.messages.Tools.DropTerminalDoneFmt, 1, "/home/test/docs")
-	if last := state.fileNotices.items[len(state.fileNotices.items)-1]; last.detail != want || last.kind != components.ToastSuccess {
-		t.Fatalf("notices %+v, want a success saying %q", state.fileNotices.items, want)
-	}
-	if len(state.terminalUploads) != 0 {
-		t.Fatal("a finished drop is still followed")
+	if err := copyDroppedPath(os.DevNull, t.TempDir()); !errors.Is(err, sftpclient.ErrNotRegularFile) {
+		t.Fatalf("copy of device: %v", err)
 	}
 }
 
-func TestDroppedFilesThatCannotBeUploadedAreReportedOnTheTerminal(t *testing.T) {
-	state, session, _, panel, paths := dropFixture(t)
-	x, y := terminalPoint(panel)
-	event := ui.FileDropEvent{X: x, Y: y, Paths: paths[:1]}
-	event.Phase = ui.FileDropDrop
-	state.FileDrop(event)
-	waitTransfersDone(t, state, session, 1)
-	state.FileDrop(event) // the same name is already there
-	waitSFTP(t, state, session, func(*sftpView) bool { return len(state.terminalUploads) == 0 })
-	last := state.fileNotices.items[len(state.fileNotices.items)-1]
-	if last.kind != components.ToastError || !strings.Contains(last.detail, "/home/test") {
-		t.Fatalf("notices %+v, want an error naming the folder", state.fileNotices.items)
+func TestLocalDropErrorsAreLocalized(t *testing.T) {
+	for _, language := range []i18n.Language{i18n.English, i18n.Chinese, i18n.TraditionalChinese} {
+		m := i18n.For(language)
+		state := &State{messages: m}
+		for err, want := range map[error]string{
+			sftpclient.ErrSymbolicLink:   m.SFTPErrCopySymlink,
+			sftpclient.ErrNotRegularFile: m.SFTPErrCopySpecialFile,
+		} {
+			if got := state.localFileError(err); got == "" || got != want || got == err.Error() {
+				t.Errorf("%s: copy error %v displayed as %q, want %q", language, err, got, want)
+			}
+		}
 	}
 }
 
-func TestDroppedFilesOnATerminalWithoutAReportGoToThePanelsFolder(t *testing.T) {
-	state, session, remote, panel, paths := dropFixture(t)
-	x, y := terminalPoint(panel)
-	event := ui.FileDropEvent{X: x, Y: y, Paths: paths[:1]}
-	event.Phase = ui.FileDropDrop
-	if result := state.FileDrop(event); !result.Handled {
-		t.Fatalf("drop result %+v", result)
+func TestLocalTerminalFileDropCopiesRefreshesAndReportsConflicts(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	state, session := openLocal(t)
+	state.Wake()
+	state.Click(hitSFTPOpen)
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	panel := state.contextRect
+	source := filepath.Join(t.TempDir(), "test.txt")
+	if err := os.WriteFile(source, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	waitTransfersDone(t, state, session, 1)
-	remote.mu.Lock()
-	_, there := remote.files["/home/test/dropped.txt"]
-	remote.mu.Unlock()
-	if !there {
-		t.Fatal("the file did not arrive in the folder the panel shows")
+	event := gfx.FileDropEvent{Phase: gfx.FileDropDrop, X: panel.X + 40, Y: panel.Y + 100, Paths: []string{source}}
+	view := session.files
+	if result := state.FileDrop(event); !result.Handled || !view.localBusy || state.modal != modalNone {
+		t.Fatalf("file panel did not take the drop: %+v, modal %v", result, state.modal)
 	}
-}
-
-func TestDropOnATerminalWhoseFolderIsUnknownIsRefused(t *testing.T) {
-	state, session, _, panel, paths := dropFixture(t)
-	state.closeSFTP(session)
-	x, y := terminalPoint(panel)
-	event := ui.FileDropEvent{X: x, Y: y, Paths: paths[:1]}
-	event.Phase = ui.FileDropOver
 	if result := state.FileDrop(event); result.Handled {
-		t.Fatalf("a terminal with no known folder accepted the hover: %+v", result)
+		t.Fatal("the busy panel let a second drop through to recording playback")
+	}
+	waitSFTP(t, state, session, func(v *sftpView) bool { return !v.localBusy })
+	if len(view.lfolder.rows) != 1 || view.lfolder.rows[0].entry.Name != "test.txt" {
+		t.Fatalf("listing after copy: %+v", view.lfolder.rows)
+	}
+	if err := os.WriteFile(source, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state.FileDrop(event)
+	waitSFTP(t, state, session, func(v *sftpView) bool { return !v.localBusy })
+	if !strings.Contains(view.errorText, state.messages.SFTPErrDirectoryExists) || !strings.Contains(view.errorText, "test.txt") {
+		t.Fatalf("duplicate error = %q", view.errorText)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "test.txt")); err != nil || string(got) != "original" {
+		t.Fatalf("existing destination = %q, %v", got, err)
 	}
 }

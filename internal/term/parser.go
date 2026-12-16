@@ -2,6 +2,8 @@ package term
 
 import (
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 type parseState uint8
@@ -49,6 +51,10 @@ type parser struct {
 	dcsOverflow bool
 	apc         []byte
 	apcOverflow bool
+	// stringLead is a 0xC2 read inside a control string that may begin a string
+	// terminator written as the UTF-8 encoding of U+009C. It joins the payload
+	// only once the byte after it shows it is not one.
+	stringLead byte
 
 	scratch []byte // buffer answers are formatted in
 }
@@ -59,8 +65,19 @@ func (t *Terminal) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	// Everything written from this buffer arrived together, so it shares one
+	// stamped time; see clockNow.
+	t.clockValid = false
 	for i := 0; i < len(p); {
 		if t.state == stGround && t.utf8n == 0 && t.charsets[t.gl] == charsetASCII {
+			// The run check stays ahead of the scan: behind it, the scan's
+			// hot path cost 7% more on a redraw of short runs.
+			if p[i] >= 0x80 {
+				if n := t.textRun(p[i:]); n > 0 {
+					i += n
+					continue
+				}
+			}
 			j := i
 			for j < len(p) && p[j] >= 0x20 && p[j] < 0x7F {
 				j++
@@ -71,29 +88,75 @@ func (t *Terminal) Write(p []byte) (int, error) {
 				continue
 			}
 		}
-		if run := t.stringRun(p[i:]); run > 0 {
-			i += run
-			continue
+		if t.inString() {
+			if run := t.stringRun(p[i:]); run > 0 {
+				i += run
+				continue
+			}
 		}
 		t.feed(p[i])
 		i++
 	}
+	// Track the rows of a multiline edit buffer, including one the line editor
+	// repainted after recalling a history entry.
+	t.noteEditedRow()
 	t.version++
 	return len(p), nil
 }
 
-// stringRun appends a printable run of a control string in one copy and
-// returns how many bytes it took, or zero when the byte needs the per-byte
-// state machine (a terminator, a C0 control, or an OSC whose limit still
-// depends on its first bytes). An inline picture's payload is megabytes, and
-// copying it one byte at a time cost more than decoding it.
-func (t *Terminal) stringRun(p []byte) int {
-	if len(p) == 0 || p[0] < 0x20 {
+// textRun writes the non-ASCII text at the start of p and returns how many
+// bytes it took, or zero when the sequence cannot be completed from p. A run
+// ends at a control character and at the end of p; the rest is the state
+// machine's, so a character split across writes still carries over.
+func (t *Terminal) textRun(p []byte) int {
+	t.runBuf = t.runBuf[:0]
+	n := 0
+	for n < len(p) && len(t.runBuf) < maxTextRun {
+		b := p[n]
+		if b >= 0x20 && b < 0x7F {
+			t.runBuf = append(t.runBuf, rune(b))
+			n++
+			continue
+		}
+		if b < 0x20 || b == 0x7F {
+			break
+		}
+		r, size := utf8.DecodeRune(p[n:])
+		if r == utf8.RuneError && size <= 1 {
+			break
+		}
+		if r >= 0x80 && r <= 0x9F {
+			break // a C1 control: the state machine runs it
+		}
+		t.runBuf = append(t.runBuf, r)
+		n += size
+	}
+	if n == 0 {
 		return 0
 	}
-	run := 0
-	for run < len(p) && p[run] >= 0x20 {
-		run++
+	t.printRunes(t.runBuf)
+	return n
+}
+
+// inString reports whether the parser is inside a control string, whose payload
+// is copied in runs rather than fed a byte at a time.
+func (t *Terminal) inString() bool {
+	switch t.state {
+	case stOSC, stDCS, stAPC:
+		return true
+	}
+	return false
+}
+
+// stringRun appends a printable run of a control string in one copy and
+// returns how many bytes it took, or zero when the byte needs the per-byte
+// state machine (a terminator, a C0 control, a 0xC2 that may begin a UTF-8
+// string terminator, or an OSC whose limit still depends on its first bytes).
+// An inline picture's payload is megabytes, and copying it one byte at a time
+// cost more than decoding it.
+func (t *Terminal) stringRun(p []byte) int {
+	if len(p) == 0 || p[0] < 0x20 || t.stringLead != 0 {
+		return 0
 	}
 	var dst *[]byte
 	limit, overflow := maxOSC, false
@@ -112,6 +175,10 @@ func (t *Terminal) stringRun(p []byte) int {
 		dst, overflow, limit = &t.apc, t.apcOverflow, maxImageSequence
 	default:
 		return 0
+	}
+	run := 0
+	for run < len(p) && p[run] >= 0x20 && p[run] != 0xC2 {
+		run++
 	}
 	if overflow {
 		return run
@@ -134,15 +201,19 @@ func (t *Terminal) stringRun(p []byte) int {
 func (t *Terminal) feed(b byte) {
 	// Input is UTF-8: C1 byte values can be continuation bytes inside a
 	// control-string payload, where ground's UTF-8 decoder is not running.
-	// Recognize string controls through their seven-bit ESC forms instead.
+	// Recognize string controls through their seven-bit ESC forms instead; in
+	// ground a C1 control is the code point the decoder produces (see c1), never
+	// a raw byte.
 	switch b {
 	case 0x18, 0x1A: // CAN, SUB cancel any sequence
+		t.stringLead = 0
 		if t.utf8n > 0 {
 			t.utf8n = 0
 		}
 		t.state = stGround
 		return
 	case 0x1B:
+		t.stringLead = 0
 		t.endString()
 		if t.utf8n > 0 {
 			t.utf8n = 0
@@ -151,6 +222,24 @@ func (t *Terminal) feed(b byte) {
 		t.state = stEscape
 		t.escInter = 0
 		return
+	}
+	if t.inString() || t.state == stString {
+		// A control string is ended by ST, which a UTF-8 stream may write as
+		// U+009C. The 0xC2 that begins it is held until the byte after it shows
+		// whether it is one; any other pair is payload.
+		if t.stringLead != 0 {
+			lead := t.stringLead
+			t.stringLead = 0
+			if b == 0x9C {
+				t.endString()
+				return
+			}
+			t.stringByte(lead)
+		}
+		if b == 0xC2 {
+			t.stringLead = b
+			return
+		}
 	}
 	switch t.state {
 	case stGround:
@@ -172,6 +261,31 @@ func (t *Terminal) feed(b byte) {
 	}
 }
 
+// stringByte appends one payload byte to the control string being read.
+func (t *Terminal) stringByte(b byte) {
+	switch t.state {
+	case stOSC:
+		limit, _ := oscLimit(t.osc)
+		if len(t.osc) < limit {
+			t.osc = append(t.osc, b)
+		} else {
+			t.oscOverflow = true
+		}
+	case stDCS:
+		if len(t.dcs) < maxSixelSequence {
+			t.dcs = append(t.dcs, b)
+		} else {
+			t.dcsOverflow = true
+		}
+	case stAPC:
+		if len(t.apc) < maxImageSequence {
+			t.apc = append(t.apc, b)
+		} else {
+			t.apcOverflow = true
+		}
+	}
+}
+
 // ground handles text and C0 controls, decoding UTF-8 as it goes.
 func (t *Terminal) ground(b byte) {
 	if t.utf8n > 0 {
@@ -183,7 +297,11 @@ func (t *Terminal) ground(b byte) {
 				if r < t.utf8min || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
 					r = 0xFFFD
 				}
-				t.print(r)
+				if r >= 0x80 && r <= 0x9F {
+					t.c1(byte(r))
+				} else {
+					t.print(r)
+				}
 			}
 			return
 		}
@@ -208,6 +326,27 @@ func (t *Terminal) ground(b byte) {
 	}
 }
 
+// c1 runs a C1 control character that arrived as the UTF-8 encoding of
+// U+0080-U+009F. Every C1 control that has a seven-bit form is that form's byte
+// after ESC plus 0x40, so the character runs as the seven-bit sequence it stands
+// for; the ones with no form do nothing. gnome-terminal, konsole and iTerm2
+// read these code points the same way, and a shell prompt that carries one
+// inside a zero-width block counts it as no cells, so printing it would put the
+// cursor off the prompt.
+//
+// The raw byte of the same value is left to the UTF-8 decoder, which reports it
+// as the replacement character: it cannot begin a sequence, so it is a stray
+// continuation byte, and xterm does not read it as a control in UTF-8 mode
+// either. A control string opened this way is closed by the same code point,
+// U+009C (see feed).
+func (t *Terminal) c1(b byte) {
+	switch b {
+	case 0x84, 0x85, 0x88, 0x8D, 0x8E, 0x8F, 0x90, 0x98, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F:
+		t.feed(0x1B)
+		t.feed(b - 0x40)
+	}
+}
+
 // control executes a C0 control character.
 func (t *Terminal) control(b byte) {
 	switch b {
@@ -219,9 +358,12 @@ func (t *Terminal) control(b byte) {
 		t.pend = false
 		if t.cx > 0 {
 			t.cx--
+			t.notePromptColumn()
 		}
 	case 0x09: // HT
+		start := t.cx
 		t.tabForward(1)
+		t.scr.lines[t.cy].recordTab(start, t.cx)
 	case 0x0A, 0x0B, 0x0C: // LF, VT, FF
 		t.pend = false
 		t.index()
@@ -231,11 +373,32 @@ func (t *Terminal) control(b byte) {
 	case 0x0D: // CR
 		t.pend = false
 		t.cx = 0
+		t.notePromptColumn()
 	case 0x0E: // SO
 		t.gl = 1
 	case 0x0F: // SI
 		t.gl = 0
 	}
+}
+
+// HT moves the cursor without overwriting existing text. Record a textual
+// tab only when the cells it crossed were empty.
+func (l *line) recordTab(start, end int) {
+	if start == end {
+		return
+	}
+	cells := l.cells[start:end]
+	for _, cell := range cells {
+		if cell.R != 0 || cell.Attr&WideTail != 0 {
+			return
+		}
+	}
+	l.touch(end)
+	cells[0].tab = int16(len(cells))
+	for i := 1; i < len(cells); i++ {
+		cells[i].tab = -int16(i)
+	}
+	l.version++
 }
 
 func (t *Terminal) tabForward(n int) {
@@ -258,6 +421,7 @@ func (t *Terminal) tabBackward(n int) {
 		}
 		t.cx = max(x, 0)
 	}
+	t.notePromptColumn()
 }
 
 // escape handles the byte after ESC.
@@ -380,13 +544,22 @@ func (t *Terminal) oscByte(b byte) {
 		t.state = stGround
 	case b < 0x20:
 	default:
-		limit, _ := oscLimit(t.osc)
-		if len(t.osc) < limit {
-			t.osc = append(t.osc, b)
-		} else {
-			t.oscOverflow = true
-		}
+		t.stringByte(b)
 	}
+}
+
+func (t *Terminal) dcsByte(b byte) {
+	if b < 0x20 {
+		return
+	}
+	t.stringByte(b)
+}
+
+func (t *Terminal) apcByte(b byte) {
+	if b < 0x20 {
+		return
+	}
+	t.stringByte(b)
 }
 
 // oscPrefixLimits are the OSC strings that may run past maxOSC, by their first
@@ -451,17 +624,56 @@ func (t *Terminal) endOSC() {
 		if t.promptToken != "" {
 			suffix = ";motty=" + t.promptToken
 		}
-		if string(text) == "A"+suffix && t.promptStartFn != nil {
-			t.promptStartFn()
+		// The owning shell's prompt is drawn after the command it just finished,
+		// so this is where a program that never restored its modes loses them.
+		// A token is required: without one, markers a program echoes are
+		// indistinguishable from the shell's own.
+		own := t.promptToken != ""
+		value := string(text)
+		if value == "A"+suffix {
+			t.inputStartSet = false
+			t.markPromptStart(own)
+			if own {
+				t.ReclaimApplicationModes()
+			}
+			if t.promptStartFn != nil {
+				t.promptStartFn()
+			}
 		}
-		if string(text) == "B"+suffix && t.promptReadyFn != nil {
-			t.promptReadyFn()
+		if value == "B"+suffix {
+			t.markInputStart(own)
+			if t.promptReadyFn != nil {
+				t.promptReadyFn()
+			}
 		}
-		if string(text) == "C"+suffix && t.commandStartFn != nil {
-			t.commandStartFn()
+		if value == "C"+suffix {
+			t.inputStartSet, t.inputSawText = false, false
+			t.mainScreenCleared = false
+			t.promptActive, t.promptDrawing, t.promptWrote, t.promptStale = false, false, false, false
+			t.dropPromptRows()
+			if t.commandStartFn != nil {
+				t.commandStartFn()
+			}
+		}
+		if strings.HasPrefix(value, "D;") && strings.HasSuffix(value, suffix) {
+			t.inputStartSet, t.inputSawText = false, false
+			t.promptActive, t.promptDrawing, t.promptWrote, t.promptStale = false, false, false, false
+			t.dropPromptRows()
+			status := strings.TrimSuffix(value[2:], suffix)
+			if code, err := strconv.Atoi(status); err == nil && code >= 0 && code <= 255 && strconv.Itoa(code) == status {
+				if own {
+					t.ReclaimApplicationModes()
+				}
+				if t.commandFinishedFn != nil {
+					t.commandFinishedFn(code)
+				}
+			}
 		}
 	case 777:
 		t.inputEnvironmentReport(text)
+		t.shellSuggestionColorReport(text)
+		t.homeDirectoryReport(text)
+		t.shellDirectoryReport(text)
 		t.osc777(text)
 	case 10, 11:
 		if len(text) == 1 && text[0] == '?' && t.haveDefaults {
@@ -479,28 +691,6 @@ func (t *Terminal) endOSC() {
 			// must not overwrite the buffer under it.
 			t.osc = nil
 		}
-	}
-}
-
-func (t *Terminal) dcsByte(b byte) {
-	if b < 0x20 {
-		return
-	}
-	if len(t.dcs) < maxSixelSequence {
-		t.dcs = append(t.dcs, b)
-	} else {
-		t.dcsOverflow = true
-	}
-}
-
-func (t *Terminal) apcByte(b byte) {
-	if b < 0x20 {
-		return
-	}
-	if len(t.apc) < maxImageSequence {
-		t.apc = append(t.apc, b)
-	} else {
-		t.apcOverflow = true
 	}
 }
 

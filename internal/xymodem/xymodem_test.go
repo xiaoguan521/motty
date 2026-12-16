@@ -275,6 +275,21 @@ func TestAYmodemNameIsReducedToAPlainName(t *testing.T) {
 	}
 }
 
+func TestAYmodemHeaderIsReadUpToItsNULPadding(t *testing.T) {
+	block := func(text string) []byte {
+		data := make([]byte, 128)
+		copy(data, text)
+		return data
+	}
+	if info := parseFileInfo(block("report.bin\x001234")); info.Size != 1234 {
+		t.Fatalf("a header with only a size: info = %+v", info)
+	}
+	info := parseFileInfo(block("report.bin\x001234 14567 100644"))
+	if info.Size != 1234 || info.ModTime.Unix() != 0o14567 || info.Mode != 0o100644 {
+		t.Fatalf("a full header: info = %+v", info)
+	}
+}
+
 func FuzzReceiver(f *testing.F) {
 	f.Add([]byte{soh, 1, 254, 0, 0})
 	f.Add([]byte{eot, eot, can, can})
@@ -314,5 +329,24 @@ func TestTwoCANBytesInsideABlockAreData(t *testing.T) {
 	receiver.Feed([]byte{eot})
 	if receiver.Err() != nil || !bytes.Equal(target.files["f"].Bytes(), data) {
 		t.Fatalf("err %v, got %d bytes", receiver.Err(), target.files["f"].Len())
+	}
+}
+
+// A receiver sends its start NAK every second until it sees SOH, so a backlog
+// of them can arrive after the first block is out; they are not damage reports.
+func TestXmodemSenderIgnoresQueuedStartNAKs(t *testing.T) {
+	random := rand.New(rand.NewSource(3))
+	list := files(random, 300)
+	sender := NewSender(XMODEM, list)
+	sender.Feed(bytes.Repeat([]byte{nak}, 20))
+	if sender.Err() != nil || sender.Finished() {
+		t.Fatalf("a backlog of start NAKs ended the transfer: %v", sender.Err())
+	}
+	if got := len(sender.TakeOutput(nil)); got != 3+128+1 {
+		t.Fatalf("sent %d bytes, want exactly one 128-byte block", got)
+	}
+	sender.Timeout() // a real NAK for block 1 is recovered by the timeout
+	if got := len(sender.TakeOutput(nil)); got != 3+128+1 {
+		t.Fatalf("timeout resent %d bytes", got)
 	}
 }

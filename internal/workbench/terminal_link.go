@@ -3,7 +3,8 @@ package workbench
 import (
 	"fmt"
 
-	"github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
 	"motty/internal/term"
 )
 
@@ -18,11 +19,20 @@ func (state *State) openTerminalLink(target string) {
 // (Command on macOS, Control elsewhere), unless the user chose plain clicks.
 // Shift is the terminal's own selection and never works on links. Other
 // modifiers stay free for what they may mean to a pointer later.
-func (state *State) terminalLinkOpens(modifiers ui.Modifiers) bool {
-	if modifiers&ui.ModifierShift != 0 {
+func (state *State) terminalLinkOpens(modifiers gfx.Modifiers) bool {
+	if modifiers&gfx.ModifierShift != 0 {
 		return false
 	}
-	return state.terminalLinkPlainClick || modifiers == defaultShortcutModifier()
+	return state.terminalLinkPlainClick || terminalLinkShortcut(modifiers)
+}
+
+// terminalLinkShortcut reports whether modifiers are exactly the platform's
+// link shortcut and nothing else. A program that tracks the mouse owns every
+// click on the grid; this chord stays the terminal's link gesture, the way
+// Shift stays its selection gesture, so a multiplexer passes the shortcut
+// through to the link rather than consuming the click.
+func terminalLinkShortcut(modifiers gfx.Modifiers) bool {
+	return modifiers == keymap.Primary
 }
 
 // terminalLinks tracks the link under the pointer. Detection stays dormant
@@ -51,10 +61,10 @@ func (links *terminalLinks) hover(screen *term.Terminal, position term.BufferPos
 			return false
 		}
 	}
-	link, ok := screen.LinksAt(position)
+	link, ok, groupHasLinks := screen.LinksAt(position)
 	changed := ok != links.hasHover || link != links.hovered
 	links.hovered, links.hasHover, links.version = link, ok, version
-	links.empty, links.emptyLine = !ok, position.Line
+	links.empty, links.emptyLine = !ok && !groupHasLinks, position.Line
 	if changed {
 		links.pressing = false
 	}
@@ -108,5 +118,5 @@ func terminalBufferPositionLess(left, right term.BufferPosition) bool {
 }
 
 func terminalLinkPosition(screen *term.Terminal, position term.Position) term.BufferPosition {
-	return term.BufferPosition{Line: screen.ViewLine(position.Row), Column: position.Column}
+	return term.BufferPosition{Line: screen.ViewLine(0) + position.Row, Column: position.Column}
 }

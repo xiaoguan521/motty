@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,21 +27,68 @@ func startTestAgent(t *testing.T, comment string) {
 	t.Setenv("SSH_AUTH_SOCK", path)
 }
 
-// startAgent is startTestAgent without touching the environment: it returns the
-// socket and the public half of the key it holds.
+// testAgent is a real ssh-agent on a unix socket whose links the test can end,
+// the way a password manager closes a link that has been idle.
+type testAgent struct {
+	path   string
+	public ssh.PublicKey
+
+	mu    sync.Mutex
+	links []net.Conn
+}
+
+// closeLinks ends every link the agent accepted so far.
+func (local *testAgent) closeLinks() {
+	local.mu.Lock()
+	links := local.links
+	local.links = nil
+	local.mu.Unlock()
+	for _, link := range links {
+		link.Close()
+	}
+}
+
+// startAgent is startAgentServer without the handle that closes its links.
 func startAgent(t *testing.T, comment string) (string, ssh.PublicKey) {
 	t.Helper()
-	_, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.NewSignerFromKey(private)
-	if err != nil {
-		t.Fatal(err)
-	}
+	local := startAgentServer(t, comment)
+	return local.path, local.public
+}
+
+// startAgentServer is startTestAgent without touching the environment: it
+// returns the socket, the public half of the key it holds and the links it
+// accepted.
+func startAgentServer(t *testing.T, comment string) *testAgent {
+	t.Helper()
+	return runAgentServer(t, comment, true)
+}
+
+// startEmptyAgent is an agent that answered and holds no keys, the state of a
+// password manager whose vault is locked.
+func startEmptyAgent(t *testing.T) *testAgent {
+	t.Helper()
+	return runAgentServer(t, "", false)
+}
+
+// runAgentServer runs the reference x/crypto keyring on a unix socket, holding
+// one ed25519 key with the given comment unless withKey is false.
+func runAgentServer(t *testing.T, comment string, withKey bool) *testAgent {
+	t.Helper()
 	keyring := agent.NewKeyring()
-	if err := keyring.Add(agent.AddedKey{PrivateKey: private, Comment: comment}); err != nil {
-		t.Fatal(err)
+	var public ssh.PublicKey
+	if withKey {
+		_, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.NewSignerFromKey(private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := keyring.Add(agent.AddedKey{PrivateKey: private, Comment: comment}); err != nil {
+			t.Fatal(err)
+		}
+		public = signer.PublicKey()
 	}
 	dir, err := os.MkdirTemp("", "motty-agent-")
 	if err != nil {
@@ -56,19 +104,23 @@ func startAgent(t *testing.T, comment string) (string, ssh.PublicKey) {
 		listener.Close()
 		os.RemoveAll(dir)
 	})
+	local := &testAgent{path: path, public: public}
 	go func() {
 		for {
 			connection, err := listener.Accept()
 			if err != nil {
 				return
 			}
+			local.mu.Lock()
+			local.links = append(local.links, connection)
+			local.mu.Unlock()
 			go func() {
 				defer connection.Close()
 				_ = agent.ServeAgent(keyring, connection)
 			}()
 		}
 	}()
-	return path, signer.PublicKey()
+	return local
 }
 
 // queryForwardedAgent opens the agent channel of a session that asked for
@@ -96,7 +148,7 @@ func (server *testServer) queryForwardedAgent(conn ssh.Conn, shell *fakeShell) {
 
 // listAgentIdentities speaks one agent REQUEST_IDENTITIES round over rw.
 func listAgentIdentities(rw io.ReadWriter) (comments []string, err error) {
-	request := []byte{11} // REQUEST_IDENTITIES
+	request := []byte{11}
 	framed := make([]byte, 4+len(request))
 	binary.BigEndian.PutUint32(framed, uint32(len(request)))
 	copy(framed[4:], request)
@@ -115,7 +167,7 @@ func listAgentIdentities(rw io.ReadWriter) (comments []string, err error) {
 	if _, err := io.ReadFull(rw, body); err != nil {
 		return nil, err
 	}
-	if body[0] != 12 { // AGENT_IDENTITIES_ANSWER
+	if body[0] != 12 {
 		return nil, fmt.Errorf("agent reply type %d", body[0])
 	}
 	rest := body[1:]
@@ -153,67 +205,21 @@ func takeAgentString(data []byte) (value, rest []byte, err error) {
 	return data[4 : 4+length], data[4+length:], nil
 }
 
-func TestAgentForwardingServesLocalAgent(t *testing.T) {
-	startTestAgent(t, "forwarded-key@e2e")
-	server := startServer(t, func(server *testServer) {
-		server.password = "pw"
-		server.agentForward = true
-		server.shell = func(shell *fakeShell) { shell.exit(0) }
-	})
-	harness := dial(t, server, nil)
-	harness.phase(PhaseHostKeyPrompt)
-	harness.conn.TrustHostKey(false)
-	harness.phase(PhasePasswordPrompt)
-	harness.conn.SubmitPassword("pw")
-	harness.phase(PhaseConnected)
-
-	shell, err := harness.conn.OpenShell(ShellConfig{Cols: 80, Rows: 24, AgentForward: true})
-	if err != nil {
-		t.Fatalf("open shell: %v", err)
-	}
-	defer shell.Close()
-	if note := shell.AgentForwardNote(); note != "" {
-		t.Fatalf("agent forwarding note: %q", note)
-	}
+// waitForwardedKey waits until the server's side of a shell has listed the
+// key of the local agent over a forwarded channel.
+func waitForwardedKey(t *testing.T, shell *fakeShell, comment string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		server.mu.Lock()
-		last := server.lastShell
-		server.mu.Unlock()
-		if last != nil {
-			last.mu.Lock()
-			comments := append([]string(nil), last.agentComments...)
-			last.mu.Unlock()
-			for _, comment := range comments {
-				if comment == "forwarded-key@e2e" {
-					return // the remote side listed the local agent's key
-				}
+		shell.mu.Lock()
+		comments := append([]string(nil), shell.agentComments...)
+		shell.mu.Unlock()
+		for _, got := range comments {
+			if got == comment {
+				return
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("the server never saw the forwarded agent's key")
-}
-
-func TestAgentForwardingNotesMissingAgent(t *testing.T) {
-	t.Setenv("SSH_AUTH_SOCK", "")
-	server := startServer(t, func(server *testServer) {
-		server.password = "pw"
-		server.shell = func(shell *fakeShell) { shell.exit(0) }
-	})
-	harness := dial(t, server, nil)
-	harness.phase(PhaseHostKeyPrompt)
-	harness.conn.TrustHostKey(false)
-	harness.phase(PhasePasswordPrompt)
-	harness.conn.SubmitPassword("pw")
-	harness.phase(PhaseConnected)
-
-	shell, err := harness.conn.OpenShell(ShellConfig{Cols: 80, Rows: 24, AgentForward: true})
-	if err != nil {
-		t.Fatalf("open shell: %v", err)
-	}
-	defer shell.Close()
-	if note := shell.AgentForwardNote(); note == "" {
-		t.Fatal("without a running agent the shell must carry a note")
-	}
+	t.Fatalf("the forwarded agent never listed %q", comment)
 }

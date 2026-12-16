@@ -2,6 +2,12 @@ import Link from 'next/link';
 import { Bot, FolderTree, KeyRound, MonitorPlay, Terminal, Waypoints, type LucideIcon } from 'lucide-react';
 import { landing } from '@/lib/landing-content';
 import { resolveLang } from '@/lib/i18n';
+import { LandingShowcase } from '@/components/landing-showcase';
+import { LandingTestimonials } from '@/components/landing-testimonials';
+import { ContributorsWall } from '@/components/contributors/ContributorsWall';
+import contributorSnapshot from '@/data/contributors.json';
+import type { ContributorActivityData } from '@/lib/contributorActivity';
+import { contributorsFromActivity } from '@/lib/contributors';
 
 const icons: Record<(typeof landing.en.features)[number]['icon'], LucideIcon> = {
   terminal: Terminal,
@@ -15,10 +21,13 @@ const icons: Record<(typeof landing.en.features)[number]['icon'], LucideIcon> = 
 export function Landing({ lang }: { lang: string }) {
   const l = resolveLang(lang);
   const c = landing[l];
+  const contributors = contributorsFromActivity(
+    (contributorSnapshot as ContributorActivityData).contributors,
+  );
 
   return (
     <main className="flex-1">
-      <section className="relative isolate overflow-hidden px-4 pt-16 pb-12 text-center">
+      <section className="relative isolate overflow-hidden px-4 pt-16 pb-4 text-center">
         <span className="mb-6 inline-block rounded-full border bg-fd-secondary px-3.5 py-1.5 text-sm font-medium text-fd-secondary-foreground">
           {c.badge}
         </span>
@@ -40,18 +49,9 @@ export function Landing({ lang }: { lang: string }) {
             {c.install}
           </Link>
         </div>
-        <div className="mx-auto mt-12 max-w-7xl rounded-xl border bg-fd-card p-1.5 shadow-xl">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/hero-dark.webp"
-            width={2800}
-            height={1750}
-            alt={c.heroAlt}
-            className="w-full rounded-lg"
-            fetchPriority="high"
-          />
-        </div>
       </section>
+
+      <LandingShowcase content={c.showcase} />
 
       <section className="relative isolate mx-auto max-w-5xl px-4 py-16">
         <div
@@ -112,19 +112,19 @@ export function Landing({ lang }: { lang: string }) {
         </div>
       </section>
 
-      <section className="mx-auto max-w-5xl px-4 py-16">
-        <h2 className="mb-10 text-center text-2xl font-semibold tracking-tight">{c.principlesTitle}</h2>
-        <div className="grid gap-px overflow-hidden rounded-2xl border bg-fd-border sm:grid-cols-3">
-          {c.principles.map((p, index) => (
-            <div key={p.title} className="bg-fd-card p-6">
-              <span className="mb-3 block font-mono text-xs tracking-widest text-fd-primary/70">
-                {String(index + 1).padStart(2, '0')}
-              </span>
-              <h3 className="mb-1.5 font-medium">{p.title}</h3>
-              <p className="text-sm leading-relaxed text-fd-muted-foreground">{p.body}</p>
-            </div>
-          ))}
-        </div>
+      <LandingTestimonials
+        title={c.testimonialsTitle}
+        items={c.testimonials}
+        label={l === 'zh' ? '用户评价' : 'Testimonials'}
+      />
+
+      <section className="mx-auto max-w-6xl px-4 py-16">
+        <ContributorsWall
+          contributors={contributors}
+          title={c.contributorsTitle}
+          desc={c.contributorsDesc}
+          lang={l}
+        />
       </section>
 
       <section className="mx-auto max-w-3xl px-4 py-16">

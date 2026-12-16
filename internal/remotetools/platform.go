@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"path"
 	"strings"
 	"unicode/utf16"
 )
 
 // ForSystem applies the remote host's command syntax, independently of the
-// client's OS. Unknown systems retain the existing portable Unix fallback.
-// Only the package's fixed-text commands may pass through it: a Docker command
+// client's OS. Windows gets PowerShell; every other system is a POSIX shell,
+// whatever distribution the host names, so Docker and Podman are both reached.
+// Only the package's fixed-text commands may pass through it: a container command
 // is spliced into a PowerShell script and a POSIX shell chain, so a caller that
 // put user text in it would turn that text into remote shell syntax.
 func ForSystem(runner Runner, system string) Runner {
@@ -19,33 +21,265 @@ func ForSystem(runner Runner, system string) Runner {
 
 type systemRunner struct {
 	Runner
-	system string
+	system        string
+	dockerContext string
+}
+
+func systemOf(runner Runner) (*systemRunner, bool) {
+	r, ok := runner.(*systemRunner)
+	return r, ok
 }
 
 func runnerSystem(runner Runner) string {
-	if r, ok := runner.(*systemRunner); ok {
+	switch r := runner.(type) {
+	case *systemRunner:
 		return r.system
+	case *engineRunner:
+		return r.system
+	case *contextRunner:
+		return runnerSystem(r.Runner)
+	default:
+		return ""
 	}
-	return ""
 }
 
+// posixShellCommand runs a POSIX command independently of the SSH account's
+// login shell (such as fish, csh, or zsh with nomatch). The host must provide
+// /bin/sh, matching internal/remotestats.
+func posixShellCommand(script string) string {
+	return "exec /bin/sh -c '" + strings.ReplaceAll(script, "'", `'\''`) + "'"
+}
+
+// probeMarker starts the probe script (inside posixShellCommand on Unix), so a
+// caller (and a test server) can tell the one engine discovery apart from the
+// commands that follow it.
+const probeMarker = "# motty-container-runtime"
+
 func (r *systemRunner) RunCommand(ctx context.Context, command string, limit int) ([]byte, error) {
-	if strings.HasPrefix(command, "docker ") {
-		args := strings.TrimPrefix(command, "docker ")
-		if r.system == "windows" {
-			command = encodePowerShell(windowsDockerPrelude + "\n& $docker " + args + " | ForEach-Object { [Console]::WriteLine([string]$_) }; exit $LASTEXITCODE")
-		} else if r.system == "darwin" {
-			command = "if command -v docker >/dev/null 2>&1; then docker " + args +
-				"; elif [ -x /usr/local/bin/docker ]; then /usr/local/bin/docker " + args +
-				"; elif [ -x /opt/homebrew/bin/docker ]; then /opt/homebrew/bin/docker " + args +
-				"; elif [ -x /Applications/Docker.app/Contents/Resources/bin/docker ]; then /Applications/Docker.app/Contents/Resources/bin/docker " + args +
-				// The marker must reach standard output: a command runner
-				// returns stdout only, so a stderr marker would be lost and the
-				// missing CLI would surface as a bare exit status instead.
-				"; else printf 'motty-docker-missing\\n'; exit 127; fi"
+	args, isEngine := strings.CutPrefix(command, "docker ")
+	if command == runtimeProbeCommand {
+		args, isEngine = "", true
+	} else if isEngine && r.dockerContext != "" && !strings.HasPrefix(args, "--context ") && !strings.HasPrefix(args, "context ") {
+		args = "--context " + r.dockerContext + " " + args
+	}
+	if r.system == "windows" {
+		if isEngine {
+			invoke := "& $docker " + args + " | ForEach-Object { [Console]::WriteLine([string]$_) }; exit $LASTEXITCODE"
+			if command == runtimeProbeCommand {
+				invoke = "[Console]::WriteLine($engine); exit 0"
+			}
+			command = encodePowerShell(windowsContainerPrelude(r.dockerContext) + "\n" + invoke)
+		}
+		return r.Runner.RunCommand(ctx, command, limit)
+	}
+	if isEngine {
+		command = unixContainerCommand(r.system, args, command == runtimeProbeCommand, r.dockerContext)
+	}
+	return r.Runner.RunCommand(ctx, posixShellCommand(command), limit)
+}
+
+// ResolveEngine discovers the container engine once and returns a Runner that
+// runs the package's container commands with the CLI that answered, without
+// running the discovery chain again for each command. A tab that lists
+// containers and then samples their usage, or a network listing that then
+// inspects each subnet, otherwise pays for the whole chain — and, on a WSL
+// distribution whose Docker Desktop CLI reaches no engine, two failed
+// `docker version` runs — before every single command. A Runner that does not
+// know the server's system has only the portable Docker command, so it is
+// returned unchanged.
+func ResolveEngine(ctx context.Context, runner Runner) (Runner, Runtime, error) {
+	system, ok := systemOf(runner)
+	if !ok {
+		return runner, RuntimeDocker, nil
+	}
+	output, err := runner.RunCommand(ctx, runtimeProbeCommand, 256)
+	text := strings.TrimSpace(string(output))
+	if err != nil {
+		if missingContainerCLI(output) {
+			return runner, RuntimeDocker, ErrNoContainerRuntime
+		}
+		if line, _, _ := strings.Cut(text, "\n"); line != "" {
+			return runner, RuntimeDocker, &Failure{Message: line, Err: err}
+		}
+		return runner, RuntimeDocker, err
+	}
+	program, runtime, ok := resolveEngineProgram(system.system, text)
+	if !ok {
+		if missingContainerCLI(output) {
+			return runner, RuntimeDocker, ErrNoContainerRuntime
+		}
+		return runner, RuntimeDocker, ErrMalformed
+	}
+	return &engineRunner{
+		Runner:        system.Runner,
+		system:        system.system,
+		runtime:       runtime,
+		program:       program,
+		dockerContext: system.dockerContext,
+	}, runtime, nil
+}
+
+// engineRunner runs container commands with the engine ResolveEngine found.
+type engineRunner struct {
+	Runner
+	system        string
+	runtime       Runtime
+	program       string
+	dockerContext string
+}
+
+func (r *engineRunner) RunCommand(ctx context.Context, command string, limit int) ([]byte, error) {
+	if command == runtimeProbeCommand {
+		return []byte(r.program + "\n"), nil
+	}
+	args, isEngine := strings.CutPrefix(command, "docker ")
+	if isEngine && r.runtime == RuntimeDocker && r.dockerContext != "" && !strings.HasPrefix(args, "--context ") && !strings.HasPrefix(args, "context ") {
+		args = "--context " + r.dockerContext + " " + args
+	}
+	if r.system == "windows" {
+		if isEngine {
+			command = encodePowerShell(windowsEngineCommand(r.runtime, args))
+		}
+		return r.Runner.RunCommand(ctx, command, limit)
+	}
+	if isEngine {
+		command = r.program + " " + args
+	}
+	return r.Runner.RunCommand(ctx, posixShellCommand(command), limit)
+}
+
+// containerEngine is one CLI the tools run: the name it is reached by, and the
+// extra places a login shell over SSH often lacks.
+type containerEngine struct {
+	name  string
+	paths []string
+}
+
+func containerEngines(system string) []containerEngine {
+	engines := []containerEngine{
+		{name: "docker", paths: []string{"/usr/local/bin/docker"}},
+		{name: "podman", paths: []string{"/usr/local/bin/podman"}},
+		{name: "nerdctl", paths: []string{"/usr/local/bin/nerdctl"}},
+	}
+	if system == "darwin" {
+		engines[0].paths = append(engines[0].paths, "/opt/homebrew/bin/docker", "/Applications/Docker.app/Contents/Resources/bin/docker")
+		engines[1].paths = append(engines[1].paths, "/opt/homebrew/bin/podman")
+		engines[2].paths = append(engines[2].paths, "/opt/homebrew/bin/nerdctl")
+	}
+	return engines
+}
+
+// engineCandidate is one way to reach an engine: the condition under which it
+// is installed and the program to run when it is.
+type engineCandidate struct {
+	condition string
+	program   string
+}
+
+func engineCandidates(system string) []engineCandidate {
+	return engineCandidatesForContext(system, "")
+}
+
+func engineCandidatesForContext(system, dockerContext string) []engineCandidate {
+	var candidates []engineCandidate
+	for _, engine := range containerEngines(system) {
+		if dockerContext != "" && engine.name != "docker" {
+			continue
+		}
+		candidates = append(candidates, engineCandidate{"command -v " + engine.name + " >/dev/null 2>&1", engine.name})
+		for _, path := range engine.paths {
+			candidates = append(candidates, engineCandidate{"[ -x " + path + " ]", path})
 		}
 	}
-	return r.Runner.RunCommand(ctx, command, limit)
+	return candidates
+}
+
+func engineRuntime(program string) Runtime {
+	switch path.Base(program) {
+	case "podman":
+		return RuntimePodman
+	case "nerdctl":
+		return RuntimeContainerd
+	}
+	return RuntimeDocker
+}
+
+// resolveEngineProgram reads the probe's answer: a Unix probe prints the
+// program it would run, and a Windows probe prints the engine name because its
+// prelude finds the executable itself. Anything else is not an answer.
+func resolveEngineProgram(system, answer string) (string, Runtime, bool) {
+	if system == "windows" {
+		switch answer {
+		case "docker", "podman", "nerdctl":
+			return answer, engineRuntime(answer), true
+		}
+		return "", 0, false
+	}
+	for _, candidate := range engineCandidates(system) {
+		if answer == candidate.program {
+			return answer, engineRuntime(answer), true
+		}
+	}
+	return "", 0, false
+}
+
+// unixContainerCommand runs args with the engine the server can actually use.
+// The engines are tried in order, Docker, Podman then nerdctl for containerd,
+// each by name on PATH and then at the places a login shell over SSH often
+// lacks (Homebrew and the Docker Desktop bundle on macOS). A CLI counts when
+// its engine answers `version`: one that is installed but reaches no engine,
+// such as the Docker a WSL distribution inherits from Docker Desktop on Windows
+// while Podman runs inside the distribution, is skipped for a later one that
+// works. When none
+// works, the first installed one runs, so its own message is what the user
+// reads. A socket that refuses the login user counts as answering, so Docker
+// still comes first when both are installed and the tools can offer sudo.
+// A probe prints the engine's name instead of running it.
+func unixContainerCommand(system, args string, probe bool, dockerContext string) string {
+	// A candidate whose engine answers version, or whose socket refuses the
+	// login user, is one the server can use. version runs once per candidate and
+	// keeps its answer, because a CLI that reaches no engine can take a second
+	// to fail and a listing must not pay that twice.
+	answers := func(c engineCandidate) string {
+		return c.condition + " && motty_engine_answers " + c.program
+	}
+	installed := func(c engineCandidate) string { return c.condition }
+	emit := func(chain *strings.Builder, keyword, condition, program string) {
+		chain.WriteString(keyword + " " + condition + "; then ")
+		if probe {
+			chain.WriteString("printf '%s\\n' '" + program + "'; ")
+		} else {
+			chain.WriteString(program + " " + args + "; ")
+		}
+	}
+	var chain strings.Builder
+	if probe {
+		chain.WriteString(probeMarker + "\n")
+	}
+	versionArgs := "version"
+	if dockerContext != "" && validName(dockerContext) {
+		versionArgs = "--context " + dockerContext + " version"
+	}
+	chain.WriteString(`motty_engine_answers() {
+motty_version=$("$1" ` + versionArgs + ` 2>&1) && return 0
+case "$motty_version" in
+*"permission denied"*) return 0 ;;
+esac
+return 1
+}
+`)
+	keyword := "if"
+	for _, reach := range []func(engineCandidate) string{answers, installed} {
+		for _, candidate := range engineCandidatesForContext(system, dockerContext) {
+			emit(&chain, keyword, reach(candidate), candidate.program)
+			keyword = "elif"
+		}
+	}
+	// The marker must reach standard output: a command runner returns stdout
+	// only, so a stderr marker would be lost and the missing CLI would surface
+	// as a bare exit status instead.
+	chain.WriteString("else printf 'motty-docker-missing\\n'; exit 127; fi")
+	return chain.String()
 }
 
 // EncodedCommand survives both cmd.exe and PowerShell OpenSSH default shells.
@@ -59,17 +293,63 @@ func encodePowerShell(script string) string {
 	return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + base64.StdEncoding.EncodeToString(data)
 }
 
-const windowsDockerPrelude = `$ErrorActionPreference='Continue'
+// windowsCandidatePrelude finds every Docker, Podman and nerdctl CLI a Windows
+// server may have, in the order a command runs them.
+func windowsCandidatePrelude(dockerContext string) string {
+	names := "@('docker','podman','nerdctl')"
+	podmanCheck := `
+    $mottyPath=Join-Path $root 'RedHat\Podman\podman.exe'
+    if (Test-Path -LiteralPath $mottyPath -PathType Leaf) { $mottyCandidates+=$mottyPath }`
+	if dockerContext != "" {
+		names = "@('docker')"
+		podmanCheck = ""
+	}
+	return `$ErrorActionPreference='Continue'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding=[Console]::OutputEncoding
-$docker=$null
-$found=Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($found) { $docker=$found.Source }
-if (!$docker) {
-  foreach ($root in @($env:ProgramW6432,$env:ProgramFiles)) {
-    if ($root) { $path=Join-Path $root 'Docker\Docker\resources\bin\docker.exe'; if (Test-Path -LiteralPath $path -PathType Leaf) { $docker=$path; break } }
+$mottyCandidates=@()
+foreach ($name in ` + names + `) {
+  $mottyFound=Get-Command ($name+'.exe') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($mottyFound) { $mottyCandidates+=$mottyFound.Source }
+}
+foreach ($root in @($env:ProgramW6432,$env:ProgramFiles)) {
+  if ($root) {
+    $mottyPath=Join-Path $root 'Docker\Docker\resources\bin\docker.exe'
+    if (Test-Path -LiteralPath $mottyPath -PathType Leaf) { $mottyCandidates+=$mottyPath }` + podmanCheck + `
   }
 }
-if (!$docker) { [Console]::WriteLine('motty-docker-missing'); exit 127 }
 `
+}
+
+func windowsContainerPrelude(dockerContext string) string {
+	versionCall := "& $mottyCli version 2>&1"
+	if dockerContext != "" && validName(dockerContext) {
+		versionCall = "& $mottyCli --context " + dockerContext + " version 2>&1"
+	}
+	return windowsCandidatePrelude(dockerContext) + `$docker=$null
+$engine=$null
+$mottySilent=$null
+foreach ($mottyCli in $mottyCandidates) {
+  if (!$mottySilent) { $mottySilent=$mottyCli }
+  $mottyOut=(` + versionCall + ` | Out-String)
+  if ($LASTEXITCODE -eq 0 -or $mottyOut -match 'permission denied') { $docker=$mottyCli; break }
+}
+if (!$docker) { $docker=$mottySilent }
+if ($docker) {
+  $engine=(Split-Path -Leaf $docker) -replace '\.exe$',''
+} else {
+  [Console]::WriteLine('motty-docker-missing'); exit 127
+}
+`
+}
+
+// windowsEngineCommand runs args with the engine ResolveEngine found. The CLI
+// is looked up the same way the probe found it, but it is not asked `version`
+// again.
+func windowsEngineCommand(runtime Runtime, args string) string {
+	return windowsCandidatePrelude("") + `$mottyEngine='` + runtime.CLI() + `'
+$docker=$mottyCandidates | Where-Object { ((Split-Path -Leaf $_) -replace '\.exe$','') -eq $mottyEngine } | Select-Object -First 1
+if (!$docker) { [Console]::WriteLine('motty-docker-missing'); exit 127 }
+& $docker ` + args + ` | ForEach-Object { [Console]::WriteLine([string]$_) }; exit $LASTEXITCODE`
+}

@@ -4,24 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/vivaui/viva/ui"
-	"motty/internal/diag"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
+	"golang.org/x/crypto/ssh"
+	"motty/internal/adb"
 	"motty/internal/ai/llm"
 	"motty/internal/ai/store"
 	"motty/internal/aiproviderimport"
+	"motty/internal/buildinfo"
+	"motty/internal/diag"
+	"motty/internal/linkwatch"
 	"motty/internal/localshell"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 	"motty/internal/update"
 	"motty/internal/vault"
+	layoutcore "motty/internal/workspace"
 )
 
 // Connection is what the workbench needs from one SSH connection. It is
@@ -42,10 +49,17 @@ type Connection interface {
 	OpenSFTP() (sftpclient.Remote, error)
 	// DialContext opens a remote stream through the authenticated connection.
 	DialContext(context.Context, string, string) (net.Conn, error)
+	// DialShellContext runs a relay command in a shell on the server and returns
+	// its input and output as a remote stream, for a server that refuses
+	// forwarded channels.
+	DialShellContext(context.Context, string, string) (net.Conn, error)
 	// Listen asks the authenticated server to open a remote listener.
 	Listen(string, string) (net.Listener, error)
+	ListenContext(context.Context, string, string, func(net.Listener) error) (net.Listener, error)
 	// RunCommand executes one bounded command on the authenticated server.
 	RunCommand(context.Context, string, int) ([]byte, error)
+	// Exec runs one command without a PTY and preserves its exit status.
+	Exec(context.Context, string, int) (sshconn.ExecResult, error)
 	// StreamCommand runs a long-lived command and hands over its stdout lines
 	// as they arrive, until the callback stops or the context ends.
 	StreamCommand(context.Context, string, int, func([]byte) bool) error
@@ -56,6 +70,12 @@ type Connection interface {
 // dialed again.
 type sharer interface {
 	Share(notify func()) (Connection, error)
+}
+
+// debugTracer is a Connection that keeps the redacted SSH stages for its own
+// exported connection log. It is optional so stand-ins need not implement it.
+type debugTracer interface {
+	DebugTrace() []string
 }
 
 // realConn adapts *sshconn.Conn, whose OpenShell returns the concrete shell
@@ -95,13 +115,153 @@ func (conn realConn) Share(notify func()) (Connection, error) {
 	return realConn{child}, nil
 }
 
+// reusablePasswordSubmitter is an optional Connection method for submitting a
+// static password known to be reusable (for example, a saved vault password
+// with no OTP combined).
+type reusablePasswordSubmitter interface {
+	SubmitReusablePassword(password string)
+}
+
+func submitReusablePassword(conn Connection, password string) {
+	if r, ok := conn.(reusablePasswordSubmitter); ok {
+		r.SubmitReusablePassword(password)
+		return
+	}
+	conn.SubmitPassword(password)
+}
+
+// The file backends use FileClient so bulk transfers run on a dedicated
+// auxiliary SSH transport instead of competing with the interactive shell's TCP
+// send buffer, while still waiting for the primary shell's login message first
+// and falling back cleanly to SessionClient when a separate transport is not
+// possible (see sshconn.FileClient).
 func (conn realConn) OpenSFTP() (sftpclient.Remote, error) {
-	return sftpclient.Open(conn.Conn.Client())
+	return conn.openFileRemote(context.Background(), sftpclient.OpenWithin)
+}
+
+func (conn realConn) OpenSudoSFTP(password string) (sftpclient.Remote, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	return conn.openFileRemote(ctx, func(ctx context.Context, client *ssh.Client) (sftpclient.Remote, error) {
+		return sftpclient.OpenSudo(ctx, client, password)
+	})
 }
 
 // OpenSCP is the file backend for a server that has no SFTP subsystem.
 func (conn realConn) OpenSCP() (sftpclient.Remote, error) {
-	return sftpclient.OpenSCP(conn.Conn.Client())
+	// SCP runs commands rather than a subsystem, and its opener has no context to
+	// honor; the endpoint comparison below still ends on its own deadline.
+	return conn.openFileRemote(context.Background(), func(_ context.Context, client *ssh.Client) (sftpclient.Remote, error) {
+		return sftpclient.OpenSCP(client)
+	})
+}
+
+// fileOpener opens a file backend on an SSH connection. ctx bounds the open
+// where the backend can honor it.
+type fileOpener func(context.Context, *ssh.Client) (sftpclient.Remote, error)
+
+// fileEndpointProbeTimeout bounds how long the file panel waits for the primary
+// connection to answer a file-subsystem probe. The probe costs one round trip on
+// a connection that is already open; a gateway that accepts the extra session
+// and then never answers it must not hold the panel at "Loading remote files"
+// (issue #3092).
+const fileEndpointProbeTimeout = 3 * time.Second
+
+// openFileRemote opens a file backend over FileClient, retrying once on the
+// primary connection when the auxiliary transport's subsystem request is
+// refused or noisy. When FileClient hands back a dedicated transport, it also
+// confirms that transport reaches the same endpoint as the interactive shell
+// before using it: a bastion or access gateway that binds each SSH connection to
+// the asset chosen on it serves its own file system on a fresh connection, so
+// the shell would sit on the selected asset while the file panel listed the
+// gateway's own directories (issues #2759 and #2857). The check opens the same
+// backend on the primary connection and compares the working directory; when it
+// cannot open there — a server that permits only one session per connection, or
+// refuses that backend — the dedicated transport is kept, since it is then the
+// only way to the files.
+func (conn realConn) openFileRemote(ctx context.Context, open fileOpener) (sftpclient.Remote, error) {
+	client, err := conn.Conn.FileClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	remote, err := open(ctx, client)
+	if err != nil && !sftpclient.IsSubsystemRefused(err) && !sftpclient.IsChannelNoise(err) && conn.Conn.InvalidateFileClient(client) {
+		if fresh, ferr := conn.Conn.FileClient(ctx); ferr == nil {
+			client = fresh
+			remote, err = open(ctx, fresh)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if primary, perr := conn.Conn.SessionClient(ctx); perr == nil && primary != client && !sameFileEndpoint(ctx, open, primary, remote) {
+		// The dedicated transport answered on a different endpoint than the
+		// shell (a gateway that reopened its menu): read the files over the
+		// primary connection, which the shell already proved is the asset the
+		// user selected.
+		remote.Close()
+		conn.Conn.InvalidateFileClient(client)
+		primaryRemote, oerr := open(ctx, primary)
+		if oerr != nil {
+			return nil, oerr
+		}
+		client, remote = primary, primaryRemote
+	}
+	return sftpclient.WithLiveness(remote, func() bool { return conn.Conn.FileClientAlive(client) }), nil
+}
+
+// sameFileEndpoint reports whether the file backend opened on the primary
+// connection reaches the same place as the one on the dedicated transport, by
+// comparing their working directory. It answers true when the primary backend
+// cannot be opened, does not answer within fileEndpointProbeTimeout, or reports
+// no directory: the dedicated transport is then kept, as there is nothing to
+// compare against and it is the only transport the server exposed for files.
+func sameFileEndpoint(ctx context.Context, open fileOpener, primary *ssh.Client, dedicated sftpclient.Remote) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, fileEndpointProbeTimeout)
+	defer cancel()
+	// The probe runs apart from the panel so that a primary connection which
+	// accepts the session and then says nothing ends at the deadline instead of
+	// keeping the file panel loading forever. The result channel is buffered: a
+	// probe that finishes after the deadline closes what it opened and returns.
+	type probeResult struct {
+		cwd string
+		err error
+	}
+	answered := make(chan probeResult, 1)
+	go func() {
+		probe, err := open(probeCtx, primary)
+		if err != nil {
+			answered <- probeResult{err: err}
+			return
+		}
+		defer probe.Close()
+		// Closing the probe is what ends a directory request the server never
+		// answers, so the deadline can end it too.
+		stop := context.AfterFunc(probeCtx, func() { _ = probe.Close() })
+		defer stop()
+		cwd, err := probe.Getwd()
+		answered <- probeResult{cwd: cwd, err: err}
+	}()
+	var want string
+	select {
+	case probe := <-answered:
+		if probe.err != nil {
+			return true
+		}
+		want = probe.cwd
+	case <-probeCtx.Done():
+		return true
+	}
+	got, err := dedicated.Getwd()
+	if err != nil {
+		return true
+	}
+	return want == got
+}
+
+// Exec runs one bounded, non-PTY SSH command and preserves its exit status.
+func (conn realConn) Exec(ctx context.Context, command string, limit int) (sshconn.ExecResult, error) {
+	return conn.Conn.Exec(ctx, command, limit)
 }
 
 // scpOpener is a Connection that can move files over SCP. It is optional: only
@@ -134,7 +294,27 @@ func openRemoteFiles(conn Connection, mode transferMode) (sftpclient.Remote, err
 }
 
 // Options configures the parts of the workbench that touch the outside world.
+// DragPreview is a picture that follows a drag outside every window.
+type DragPreview interface {
+	// MoveTo puts the picture's top-left at origin, in screen coordinates.
+	MoveTo(origin gfx.Point)
+	Close()
+}
+
 type Options struct {
+	// TerminalTransparency enables per-pixel desktop compositing for the main window.
+	TerminalTransparency bool
+	// WindowBlur enables blurring what lies behind the main window, where the
+	// platform offers it.
+	WindowBlur bool
+	// WindowBlurRadius reports that the platform honors a blur radius in points.
+	// Without it blur is a switch at the system's own strength.
+	WindowBlurRadius bool
+	// D3D11Renderer reports whether the host uses Viva's Windows renderer.
+	D3D11Renderer bool
+	// DevelopmentSource offers a one-way import into an unused development
+	// profile. Nil disables discovery, including for explicit test profiles.
+	DevelopmentSource *DevelopmentSource
 	// KnownHostsPath is where trusted host keys are remembered. Empty means
 	// motty/known_hosts under the user's config directory.
 	KnownHostsPath string
@@ -147,11 +327,33 @@ type Options struct {
 	// Invalidate asks the window to repaint. Connection goroutines call it
 	// when their status changes; the window then calls Wake.
 	Invalidate func()
+	// Post runs work on the window thread, from any goroutine. Nil keeps the
+	// window's own inbox, which Wake drains; a window opened by the application
+	// passes Viva's app.Application.Post.
+	Post func(func())
+	// PostAfter runs work on the window thread after a delay, from any
+	// goroutine. It does not wait for a paint, so a timer advances the state of
+	// a hidden, minimized, or covered window too. Nil means the host has no
+	// event loop to schedule on, and a headless test drives Wake itself; a
+	// window opened by the application passes Viva's app.Application.PostAfter.
+	PostAfter func(time.Duration, func()) (stop func())
+	// SetMenuBar installs the application's own menus; nil leaves the menu bar
+	// to the host platform. Non-macOS hosts report app.ErrUnsupported.
+	SetMenuBar func([]app.Menu) error
+	// Invalidator is the same window's invalidator, for a page that declares a
+	// ui.Effect: the effect wakes the window itself when its work finishes. Nil
+	// leaves such a page's results waiting for the next paint.
+	Invalidator *app.Invalidator
 	// NewWindow creates another independent workbench window through Viva's
 	// application lifecycle. Nil means the host did not enable multi-window.
 	NewWindow func() error
+	// InitialLocalTerminal asks this window to open a local shell after unlock.
+	InitialLocalTerminal *LocalTerminalLaunch
+	// NewLocalTerminalWindow opens a separate window for a command-line request.
+	// A nil callback disables all forwarded local shells, including tab reuse.
+	NewLocalTerminalWindow func(LocalTerminalLaunch) error
 	// OpenContentWindow is Viva's reusable native content-window factory.
-	OpenContentWindow func(app.Config, *ui.Canvas) (*app.ContentWindow, error)
+	OpenContentWindow func(app.Config, *gfx.Canvas) (*app.ContentWindow, error)
 	// CloseWindow closes this window the way its close button does. Command+W
 	// calls it on a page that has no tab to close. Nil leaves that key unbound.
 	CloseWindow func()
@@ -160,6 +362,13 @@ type Options struct {
 	Keystore vault.Keystore
 	// Dial starts a connection. Nil dials for real.
 	Dial func(sshconn.Config) Connection
+	// ADBDevices discovers local ADB devices, connecting the wireless selector
+	// it is given first. Nil uses the installed adb.
+	ADBDevices func(context.Context, string) ([]adb.Device, error)
+	// ADBConn builds the device tab's connection. Nil runs the installed adb.
+	ADBConn func(Host, func()) Connection
+	// LaunchADBMirror opens scrcpy for a device. Nil uses the installed scrcpy.
+	LaunchADBMirror func(string) error
 	// Log holds the program's recent log lines, for the diagnostics report. Nil
 	// leaves the report without any.
 	Log *diag.Log
@@ -177,18 +386,42 @@ type Options struct {
 	// OpenDirectory chooses one local directory for recursive transfers. Nil
 	// uses app.OpenDirectory.
 	OpenDirectory func(app.OpenDirectoryOptions) (string, error)
+	// OpenDirectories chooses local folders for a single batch upload.
+	OpenDirectories func(app.OpenDirectoryOptions) ([]string, error)
 	// Raise brings this window to the front, for a request from outside (a link,
 	// or a second launch). Nil leaves the window where it is.
 	Raise func()
 	// StartAtLogin reads and changes starting the program at login. Nil hides
 	// the setting.
 	StartAtLogin *LoginStart
+	// StartElevated starts a copy of the program with administrator rights,
+	// given the arguments the copy is launched with (ElevatedTerminalArgs). Nil
+	// hides every way to ask for one: this system has none, or the program
+	// already runs with the rights.
+	StartElevated func(args []string) error
+	// Elevated makes this an elevated window: one of the copy that
+	// StartElevated started. It shows the user's own look and nothing else of the
+	// profile, and writes none of it; see elevated.go.
+	Elevated bool
+	// InstalledShells lists the shells this computer offers for a local terminal.
+	// Nil looks at the computer.
+	InstalledShells func() []localshell.Choice
+	// StartShell is the shell the first terminal of an elevated window runs: a
+	// program path, or "wsl:" and a distribution. A request the computer's own
+	// shells do not include starts the default one. Empty is the default.
+	StartShell string
 	// StatusArea reports whether the application has an icon in the status
 	// area, which is what makes "stay there on close" a choice. Nil, or false,
 	// hides the setting.
 	StatusArea func() bool
-	// CheckUpdate asks the release feed for the newest version. Nil asks GitHub.
-	CheckUpdate func() (update.Release, error)
+	// SetTrayIcon shows or hides the application's status-area icon, the choice
+	// the General settings offer beside starting at login. Nil hides the setting.
+	SetTrayIcon func(visible bool)
+	// SetGlobalToggleShortcut registers, replaces or clears the system-wide
+	// hotkey that brings Motty to the front or hides it. Nil hides the setting.
+	SetGlobalToggleShortcut func(shortcut app.GlobalShortcut, enabled bool) error
+	// CheckUpdate asks the release feed for the newest version using the given HTTP client (or default when nil).
+	CheckUpdate func(*http.Client) (update.Release, error)
 	// Updater installs a newer release over the running program. Nil, or a nil
 	// Quit, offers only the download page.
 	Updater Updater
@@ -206,9 +439,18 @@ type Options struct {
 	// coordinates) and calls adopt with its state before it first paints; it is
 	// what dropping a tab outside every window does. Nil means a tab cannot be
 	// torn off.
-	TearOff func(origin ui.Point, adopt func(*State)) error
+	TearOff func(origin gfx.Point, adopt func(*State)) error
+	// OpenDragPreview shows a picture of size at origin (screen coordinates),
+	// drawn by paint, above every window; it is what follows a tab dragged out
+	// of every window, where no window can draw it. An error, or nil, means the
+	// platform cannot, and the window shows what it can at its own edge.
+	OpenDragPreview func(size gfx.Size, origin gfx.Point, paint func(canvas *gfx.Canvas, size gfx.Size)) (DragPreview, error)
 	// Blank starts the window empty: no tabs are restored into it.
 	Blank bool
+	// WindowID is which window of this run it is: the first is 1, and each window
+	// keeps its own tabs, its own place and its own record under that number.
+	// Zero is the first window.
+	WindowID int
 	// RememberWindowFrame saves where this window's content area is, and opens
 	// the next first window there. Only the first window of a process sets it;
 	// a torn-off or secondary window belongs to one session.
@@ -216,6 +458,14 @@ type Options struct {
 	// OpenPath opens a local document with the system's default application. Nil
 	// uses app.OpenPath.
 	OpenPath func(string) error
+	// OpenFolder 在系统文件管理器中进入本地目录。
+	OpenFolder func(string) error
+	// RevealPath selects a completed local download in the system's file manager.
+	// Nil uses app.RevealPath; tests may supply a recording function.
+	RevealPath func(string) error
+	// LaunchCustomEditor starts a user-chosen executable with one path. Nil uses
+	// Viva's system launcher.
+	LaunchCustomEditor func(executable, path string) error
 	// OpenSchemeURL hands a link to the application registered for a custom URL
 	// scheme, for the folder an editor is asked to open. Nil uses
 	// app.OpenSchemeURL.
@@ -224,13 +474,24 @@ type Options struct {
 	// custom URL scheme, to list only the editors that are installed. Nil uses
 	// app.SchemeHandlerAvailable.
 	SchemeHandlerAvailable func(scheme string) (bool, error)
+	// DefaultSchemeRoute reports which application handles a custom URL scheme,
+	// so the jms:// setting can say whether links open here or elsewhere. Nil
+	// uses app.DefaultSchemeRoute.
+	DefaultSchemeRoute func(scheme string) (app.SchemeRoute, error)
+	// ClaimSchemeHandler makes Motty the handler for a custom URL scheme. Nil
+	// uses app.ClaimSchemeHandler.
+	ClaimSchemeHandler func(scheme string) error
+	// ReleaseSchemeHandler puts back the handler a custom URL scheme had before
+	// Motty claimed it. Nil uses app.ReleaseSchemeHandler.
+	ReleaseSchemeHandler func(scheme, previous string) error
 	// FileIcon returns the system's icon for a local file or folder at the given
 	// pixel size, as the file panel shows an application bundle with its own icon.
 	// Nil uses app.FileIcon.
-	FileIcon func(path string, pixels int) (ui.Bitmap, error)
-	// EditPollInterval is how often a file open in the system's editor is looked
-	// at for a save. Zero means a second.
-	EditPollInterval time.Duration
+	FileIcon func(path string, pixels int) (gfx.Bitmap, error)
+	// EditQuietPeriod is how long a file open in the system's editor must stay
+	// as the editor wrote it before it is sent back. Zero means
+	// defaultEditQuietPeriod.
+	EditQuietPeriod time.Duration
 	// PreferredLanguages is the system's language list, most preferred first. It
 	// decides the language of a user who has not chosen one. Nil uses
 	// app.PreferredLanguages.
@@ -238,13 +499,27 @@ type Options struct {
 	// SystemAppearance is the system's light or dark look. It decides the look of
 	// a user who has not chosen one. Nil uses app.SystemAppearance.
 	SystemAppearance func() app.Appearance
+	// LockKeys reports which of this computer's lock keys are on, which a remote
+	// desktop tells the system on the other side so that both keyboards type
+	// the same case. Nil uses app.LockKeys. It is asked on the window thread,
+	// where the platform answers.
+	LockKeys func() gfx.LockKeys
 	// WatchSystemAppearance calls its argument whenever the system's look changes
 	// and returns what stops that. Nil uses app.WatchSystemAppearance.
 	WatchSystemAppearance func(changed func()) (stop func())
+	// WatchNetworkChanges calls its argument after each change of the machine's
+	// network path — a different set of interface addresses, which is what a
+	// Wi-Fi switch, an unplugged cable and a VPN coming up look like — and
+	// returns what stops that. The report runs on a goroutine. Nil polls the
+	// interfaces every two seconds; tests report changes by hand.
+	WatchNetworkChanges func(report func(linkwatch.Change)) (stop func())
 	// SetNativeAppearance pins the look of what the system draws for the window
 	// (buttons, menus, dialogs, native text editing). Nil uses
 	// app.SetNativeAppearance.
 	SetNativeAppearance func(app.Appearance)
+	// SetAppIcon updates this window and the application's status icon on the
+	// event-loop thread when the icon color changes, including from another window.
+	SetAppIcon func(app.WindowIcon)
 	// Executable is the path of the running program, which the settings page
 	// puts into the client configuration of the MCP server that needs no window.
 	// Nil uses os.Executable.
@@ -252,9 +527,39 @@ type Options struct {
 	// SetClipboardText replaces the system clipboard after the configured OSC
 	// 52 policy permits it. Nil uses app.SetClipboardText.
 	SetClipboardText func(string) error
+	// SetSensitiveClipboardText writes a secret to the system clipboard with
+	// platform privacy hints (excluding clipboard history and cloud sync where
+	// supported) and returns a callback that clears the clipboard only when its
+	// ownership or sequence number has not changed. Nil uses
+	// app.SetSensitiveClipboardText.
+	SetSensitiveClipboardText func(string) (func() (bool, error), error)
+	// SensitiveClipboard reports whether SetSensitiveClipboardText can keep a
+	// secret out of clipboard history and sync on this platform; without it a
+	// password is never offered for copying. Nil asks Viva for the capability.
+	SensitiveClipboard func() bool
 	// ClipboardText reads the system clipboard for an explicit paste shortcut.
 	// Nil uses app.ClipboardText.
 	ClipboardText func() (string, error)
+	// SetPrimarySelection updates X11 PRIMARY as terminal text is selected. Nil
+	// uses app.SetPrimarySelection; unsupported platforms ignore the error.
+	SetPrimarySelection func(string) error
+	// PrimarySelection reads X11 PRIMARY for a terminal middle-click. Nil uses
+	// app.PrimarySelection.
+	PrimarySelection func() (string, error)
+	// ClipboardFiles reads the paths of the files the system clipboard holds: a
+	// desktop session offers them to the remote system, and a paste in the
+	// assistant's message box attaches them. Nil uses app.ClipboardFiles.
+	ClipboardFiles func() ([]string, error)
+	// SetClipboardFiles puts files on the system clipboard, as a file manager
+	// does after a copy. Nil uses app.SetClipboardFiles.
+	SetClipboardFiles func([]string) error
+	// SetClipboardFilePromises puts files on the system clipboard whose content
+	// is produced when the user pastes them, for a remote desktop's files that
+	// stay on the server until then. Nil uses app.SetClipboardFilePromises.
+	SetClipboardFilePromises func([]app.FilePromise, func()) error
+	// ClipboardFilePromises reports whether the system clipboard can hold
+	// promised files. Nil asks Viva for the capability.
+	ClipboardFilePromises func() bool
 	// ClipboardImagePNG reads an image from the system clipboard as PNG bytes.
 	// Nil uses app.ClipboardImagePNG.
 	ClipboardImagePNG func() ([]byte, error)
@@ -278,9 +583,30 @@ type Options struct {
 	Notify func(app.Notification) error
 	// Bell sounds the terminal bell. Nil plays the system alert sound.
 	Bell func() error
+	// FontFamilies lists every installed font family, for the choice of the
+	// interface's own. Nil uses the platform's list.
+	FontFamilies func() []string
+	// FontWeights lists the weights a family is installed with, ascending, for
+	// the main and the bold text of the interface. Nil uses the platform's list,
+	// and an empty list where the platform cannot report a family's weights.
+	FontWeights func(family string) []int
+	// SetInterfaceFont names the family the window's text is drawn in, or ""
+	// for the platform's own interface font, and the weights its main and bold
+	// text are drawn at (0 for the platform's own); it reports whether the
+	// platform can follow a family at all. Nil uses the platform's own.
+	SetInterfaceFont func(family string, main, bold int) bool
 	// MonoFamilies lists the installed fixed-pitch font families. Nil uses
 	// app.MonospaceFamilies.
 	MonoFamilies func() []string
+	// TerminalSymbolFont is the family of an icon-only font the application
+	// registered at run time, or "". Every terminal face puts it last, for the
+	// private-use glyphs the chosen font and the fallbacks lack.
+	TerminalSymbolFont string
+	// SetTerminalFontWeights names the weights the terminal's text is drawn at,
+	// main for its regular text and bold for its bold runs (0 for the platform's
+	// own), and reports whether the platform has the choice. Nil uses the
+	// platform's own.
+	SetTerminalFontWeights func(main, bold int) bool
 	// WallNow is the time of day, for one-time codes. Nil uses time.Now.
 	WallNow func() time.Time
 	// Now is a monotonic clock, for how long a connection has taken and how long
@@ -298,13 +624,21 @@ func (options Options) withDefaults() Options {
 		if err != nil {
 			dir = os.TempDir()
 		}
-		options.KnownHostsPath = filepath.Join(dir, "motty", "known_hosts")
+		options.KnownHostsPath = filepath.Join(dir, buildinfo.DataName, "known_hosts")
 	}
 	if options.StatePath == "" {
 		options.StatePath = filepath.Join(filepath.Dir(options.KnownHostsPath), "config.db")
 	}
 	if options.Dial == nil {
 		options.Dial = func(config sshconn.Config) Connection { return realConn{sshconn.Dial(config)} }
+	}
+	if options.ADBDevices == nil {
+		client := adb.Client{}
+		options.ADBDevices = client.Discover
+	}
+	if options.LaunchADBMirror == nil {
+		client := adb.Client{}
+		options.LaunchADBMirror = client.Launch
 	}
 	if options.SaveFile == nil {
 		options.SaveFile = app.SaveFile
@@ -315,14 +649,26 @@ func (options Options) withDefaults() Options {
 	if options.OpenDirectory == nil {
 		options.OpenDirectory = app.OpenDirectory
 	}
+	if options.OpenDirectories == nil {
+		options.OpenDirectories = app.OpenDirectories
+	}
 	if options.OpenPath == nil {
 		options.OpenPath = app.OpenPath
+	}
+	if options.OpenFolder == nil {
+		options.OpenFolder = openSystemFolder
+	}
+	if options.RevealPath == nil {
+		options.RevealPath = app.RevealPath
+	}
+	if options.LaunchCustomEditor == nil {
+		options.LaunchCustomEditor = app.OpenWith
 	}
 	if options.FileIcon == nil {
 		options.FileIcon = app.FileIcon
 	}
-	if options.EditPollInterval <= 0 {
-		options.EditPollInterval = defaultEditPollInterval
+	if options.EditQuietPeriod <= 0 {
+		options.EditQuietPeriod = defaultEditQuietPeriod
 	}
 	if options.OpenURL == nil {
 		options.OpenURL = app.OpenURL
@@ -333,20 +679,43 @@ func (options Options) withDefaults() Options {
 	if options.SchemeHandlerAvailable == nil {
 		options.SchemeHandlerAvailable = app.SchemeHandlerAvailable
 	}
+	if options.DefaultSchemeRoute == nil {
+		options.DefaultSchemeRoute = app.DefaultSchemeRoute
+	}
+	if options.ClaimSchemeHandler == nil {
+		options.ClaimSchemeHandler = app.ClaimSchemeHandler
+	}
+	if options.ReleaseSchemeHandler == nil {
+		options.ReleaseSchemeHandler = app.ReleaseSchemeHandler
+	}
 	if options.PreferredLanguages == nil {
 		options.PreferredLanguages = app.PreferredLanguages
 	}
 	if options.SystemAppearance == nil {
 		options.SystemAppearance = app.SystemAppearance
 	}
+	if options.LockKeys == nil {
+		options.LockKeys = app.LockKeys
+	}
 	if options.WatchSystemAppearance == nil {
 		options.WatchSystemAppearance = app.WatchSystemAppearance
+	}
+	if options.WatchNetworkChanges == nil {
+		options.WatchNetworkChanges = func(report func(linkwatch.Change)) func() {
+			return linkwatch.Watch(report)
+		}
 	}
 	if options.SetNativeAppearance == nil {
 		options.SetNativeAppearance = app.SetNativeAppearance
 	}
 	if options.SetClipboardText == nil {
 		options.SetClipboardText = app.SetClipboardText
+	}
+	if options.SetSensitiveClipboardText == nil {
+		options.SetSensitiveClipboardText = app.SetSensitiveClipboardText
+	}
+	if options.SensitiveClipboard == nil {
+		options.SensitiveClipboard = func() bool { return app.Supports(app.CapabilityClipboardSensitive) }
 	}
 	if options.Executable == nil {
 		options.Executable = executableOf
@@ -357,6 +726,24 @@ func (options Options) withDefaults() Options {
 	if options.ClipboardText == nil {
 		options.ClipboardText = app.ClipboardText
 	}
+	if options.SetPrimarySelection == nil {
+		options.SetPrimarySelection = app.SetPrimarySelection
+	}
+	if options.PrimarySelection == nil {
+		options.PrimarySelection = app.PrimarySelection
+	}
+	if options.ClipboardFiles == nil {
+		options.ClipboardFiles = app.ClipboardFiles
+	}
+	if options.SetClipboardFiles == nil {
+		options.SetClipboardFiles = app.SetClipboardFiles
+	}
+	if options.SetClipboardFilePromises == nil {
+		options.SetClipboardFilePromises = app.SetClipboardFilePromises
+	}
+	if options.ClipboardFilePromises == nil {
+		options.ClipboardFilePromises = func() bool { return app.Supports(app.CapabilityClipboardFilePromise) }
+	}
 	if options.Notify == nil {
 		options.Notify = app.SendNotification
 	}
@@ -365,6 +752,18 @@ func (options Options) withDefaults() Options {
 	}
 	if options.MonoFamilies == nil {
 		options.MonoFamilies = app.MonospaceFamilies
+	}
+	if options.SetTerminalFontWeights == nil {
+		options.SetTerminalFontWeights = app.SetMonospaceFontWeights
+	}
+	if options.FontFamilies == nil {
+		options.FontFamilies = app.FontFamilies
+	}
+	if options.FontWeights == nil {
+		options.FontWeights = app.FontWeights
+	}
+	if options.SetInterfaceFont == nil {
+		options.SetInterfaceFont = app.SetInterfaceFont
 	}
 	if options.WallNow == nil {
 		options.WallNow = time.Now
@@ -385,8 +784,13 @@ const (
 	modalDeleteHost
 	modalMoveHostGroup
 	modalHostImportResult
+	modalSessionImportPreview
+	modalMobaEncoding
 	modalNewForward
 	modalNewProxy
+	modalProxyBatchAssociate
+	modalProxyDeleteConfirm
+	modalProxyBatchDeleteConfirm
 	modalHostKey
 	modalKeyPassphrase
 	modalPassword
@@ -394,11 +798,19 @@ const (
 	modalCommandPalette
 	modalShortcutCapture
 	modalStateNotice
+	modalDevelopmentImport
 	modalVaultUnlock
 	modalVaultForget
 	modalHighlightRule
-	modalSnippet
+	modalRuleManager
+	modalSnippetDelete
+	modalSnippetGroups
+	modalSnippetMoveGroup
+	modalSnippetGroupRename
+	modalSnippetGroupDelete
+	modalSnippetVariables
 	modalImportSessions
+	modalImportAgent
 	modalFontPicker
 	modalOutboundProxy
 	modalForm
@@ -407,20 +819,41 @@ const (
 	modalXYTransfer
 	modalOpenLink
 	modalRenameTab
+	modalLocalStartupCommand
+	modalDesktopResolution
 	modalAIRename
 	modalCloseTabs
+	modalQuitKeepWindows
 	modalSessionLink
 	modalAutofillRule
 	modalAutofillConfirm
 	modalHistory
 	modalUpdate
 	modalUpdateProgress
+	modalFileProperties
 	modalDashboard
 	modalDashboardAdd
 	modalToolbarSettings
+	modalSidebarSettings
+	modalModuleWindows
 	modalSFTPColumns
+	modalSudoSFTP
 	modalTerminalInput
 	modalDeleteRule
+	modalWorkspaceDraft
+	modalWorkspaceSave
+	modalWorkspaceTemplateDelete
+	modalLocalProxy
+	modalCredential
+	modalProxyProfile
+	modalPasteReview
+	modalIconColorPicker
+	modalThemeEditor
+	modalAgentHosts
+	modalHostKeyDeploy
+	modalAppLock
+	modalRecordingPlayback
+	modalCopyCredentialConfirm
 )
 
 // tone colors a session's headline.
@@ -439,6 +872,7 @@ const maxBannerLines = 8
 // page. A tab that is dialed again keeps its terminal history. Dialing returns
 // at once; everything after happens on the connection's goroutine.
 func (state *State) startConnection(session *Session, host Host) {
+	session.recordRecent = !session.autoRestore
 	state.cancelReconnect(session)
 	// A user dial is a new logical session; automatic retries and the
 	// share-refusal re-dial go through startConnectionMode and keep the row.
@@ -447,12 +881,39 @@ func (state *State) startConnection(session *Session, host Host) {
 }
 
 func (state *State) startConnectionMode(session *Session, host Host, automatic bool) {
+	state.startConnectionWithSize(session, host, automatic, nil)
+}
+
+func (state *State) startConnectionWithSize(session *Session, host Host, automatic bool, resize *desktopTarget) {
+	if state.appAccessBlocked() {
+		return
+	}
+	if workspaceID, _, ok := state.deck.PaneForSession(layoutcore.SessionID(session.ID)); ok {
+		state.clearWorkspaceBroadcast(workspaceID)
+	}
+	if automatic {
+		session.recordRecent = false
+	}
+	// A multiplexer tab attaching again borrows the tab it was opened on, as it
+	// did when it opened, whatever the sharing setting says about splits.
+	borrow := session.muxBorrow
+	session.muxBorrow = 0
 	session.resetLatency()
 	avoidShare := session.avoidShare || loopbackTunnel(host)
+	session.freshOTP = session.avoidShare && session.tabShare != nil
 	session.avoidShare = false
-	state.stopSessionForwards(session.ID, false)
+	session.tabShare, session.waitingFor = nil, nil
+	session.shared, session.sharedFrom = false, 0
+	// A new transport deserves its own attempt: the server may accept another
+	// channel now, or the host may have changed.
+	session.fileConnectionSeparate = false
+	session.closeSSHBrowser()
+	session.stopRemoteLogs()
+	state.redialSessionForwards(session.ID)
+	state.closeCompletionPath(session)
 	state.closeSFTP(session)
 	state.stopRemoteStats(session)
+	session.sudoCommands, session.sudoPassword = false, ""
 	if session.term != nil && session.term.shell != nil {
 		releaseShell(session.term.shell)
 	}
@@ -462,28 +923,42 @@ func (state *State) startConnectionMode(session *Session, host Host, automatic b
 	}
 	if session.term != nil {
 		session.term.recording.stop()
+		state.stopTerminalOutputLog(session.term)
 	}
 	if !automatic {
 		state.cancelReconnect(session)
 	}
 	session.established = false
 	session.disconnected = false
-	session.restored = false
-	session.autoRestore, session.restoreNote = false, ""
+	if session.restored && session.HostID == localHostID && state.localStart == localStartHome {
+		// The folder a restored tab was left in is what the home choice
+		// forgets; a tab that ends and starts again in this run keeps its own.
+		session.localDirectory = ""
+	}
+	session.autoRestore = session.restored && session.autoRestore
+	session.restored, session.restoreNote = false, ""
 	session.host = host
+	session.dialedProtocol, session.dialedTerminal = host.Protocol, host.Terminal
+	session.freezeDialedSSHPolicy(host)
+	session.reusePolicy = reusePolicyFor(host)
+	session.reuseOptions = host.SSHOptions.Clone()
+	session.reuseRoute, session.reuseRouteValid = state.reuseRouteFor(host)
+	session.agent, session.agentWatch = agentNone, agentWatch{}
 	session.Address = state.sessionAddress(host)
 	session.endpoint = sshconn.Endpoint{Host: host.Address, Port: host.Port, User: state.login(host)}
 	session.role = sshconn.EndpointTarget
 	session.jumpPath = ""
-	if host.ID == localHostID {
+	session.desktopTunnel = false
+	if host.isLocal() {
 		// A shell on this machine: nothing to dial, so it is connected at once.
-		shell := host.localShell
-		if shell == "" {
-			shell = state.localShell
+		if state.preparingInitialLocal {
+			conn := newLocalConn(host.localShell, state.networkProxy)
+			conn.backgroundShell, conn.prepareOnWake = true, true
+			session.conn = conn
+			state.finishStartingConnection(session, automatic)
+			return
 		}
-		conn := newLocalConn(shell, state.networkProxy)
-		conn.dir = localStartupDirectory(session.localDirectory, conn.shell)
-		session.conn = conn
+		session.conn = state.localConnection(session, host)
 		state.finishStartingConnection(session, automatic)
 		// There is no goroutine to report that it is connected, so say so now:
 		// the shell starts here instead of on a wake nobody would send.
@@ -495,11 +970,50 @@ func (state *State) startConnectionMode(session *Session, host Host, automatic b
 	}
 	if host.isDesktop() {
 		// A remote desktop: dialed in the background, through SSH if the host says so.
-		if session.desk != nil {
-			session.desk.close()
-			session.desk = nil
+		var target desktopTarget
+		keyboardReleased := resize != nil && session.desk != nil && session.desk.released
+		session.closeDesktop()
+		var previous *desktopConn
+		if resize == nil {
+			target = state.desktopTargetFor(session)
+		} else {
+			target = *resize
+			previous, _ = session.conn.(*desktopConn)
+			session.inheritedPasswordName, session.inheritedPassword = session.typedPasswordName, session.typedPassword
 		}
-		session.conn = state.newDesktopConn(session, host)
+		conn := state.newDesktopConn(session, host, target, previous)
+		conn.resizeRedial, conn.keyboardReleased = resize != nil, keyboardReleased
+		session.conn = conn
+		state.finishStartingConnection(session, automatic)
+		return
+	}
+	if host.mosh() {
+		// An SSH host whose terminal runs over mosh: the SSH connection is the
+		// bootstrap, and the session has no SSH server once it is up.
+		config, _ := state.sshConfigFor(session, host)
+		session.conn = state.newBootConn(session, host, config, "mosh", launchMosh)
+		state.finishStartingConnection(session, automatic)
+		return
+	}
+	if host.et() {
+		// An SSH host whose terminal runs over Eternal Terminal: the SSH
+		// connection starts etterminal, and the session has no SSH server once
+		// the terminal is up.
+		config, _ := state.sshConfigFor(session, host)
+		launch := launchET(etDialer(host, state.proxyForHost(host)), session.jumpPath != "")
+		session.conn = state.newBootConn(session, host, config, "et", launch)
+		state.finishStartingConnection(session, automatic)
+		return
+	}
+	if host.Protocol == protocolADB {
+		// A device tab: adb answers here, the terminal runs `adb shell`, and
+		// the file panel streams through the same adb.
+		notify := state.notifyFor(session)
+		if state.options.ADBConn != nil {
+			session.conn = state.options.ADBConn(host, notify)
+		} else {
+			session.conn = state.newADBConn(host, notify)
+		}
 		state.finishStartingConnection(session, automatic)
 		return
 	}
@@ -509,22 +1023,68 @@ func (state *State) startConnectionMode(session *Session, host Host, automatic b
 		state.finishStartingConnection(session, automatic)
 		return
 	}
-	config, valid := state.sshConfigFor(session, host)
-	if valid && state.shareConnections == shareConnectionsOn && !avoidShare {
-		if shared, _ := state.shareFrom(session, host); shared != nil {
-			session.conn, session.shared = shared, true
-			state.finishStartingConnection(session, automatic)
-			// Nothing will report that it is connected, so say so now: the shell
-			// starts here instead of on a wake nobody would send.
-			if status := session.conn.Status(); status.Version != session.version {
-				state.apply(session, status)
-			}
-			state.pump(session)
-			return
+	state.connectSSHTransport(session, avoidShare, borrow)
+	state.finishStartingConnection(session, automatic)
+	if session.shared {
+		state.startBorrowedShell(session)
+	}
+}
+
+// connectSSHTransport chooses a transport for a terminal, including tabs
+// whose original dial finished while they waited. Only splits and copies
+// follow the global sharing preference.
+//
+// borrow, if not 0, is the tab a multiplexer tab attaching again was opened
+// on: its connection is borrowed first, as it was when the tab opened.
+func (state *State) connectSSHTransport(s *Session, avoidShare bool, borrow uint32) {
+	config, valid := state.sshConfigFor(s, s.host)
+	// Let the shell receive the login message before any probes (ADR 0025). A
+	// multiplexer tab that looks for its session before it attaches runs that
+	// command first, and an attach shows no login message: its commands must
+	// not wait for a shell that waits for them.
+	config.PrimaryShell = !s.muxCheckOnOpen
+	s.conn, s.tabShare, s.waitingFor = nil, nil, nil
+	switch {
+	case !valid || avoidShare:
+	case borrow != 0:
+		if shared, lender := state.shareFrom(s, s.host, borrow); shared != nil {
+			s.conn, s.sharedFrom = shared, lender.ID
+			break
+		}
+		s.tabShare = state.tabShareFor(s, config)
+		state.shareTab(s)
+	case s.splitFrom == 0:
+		s.tabShare = state.tabShareFor(s, config)
+		state.shareTab(s)
+	case state.shareConnections == shareConnectionsOn:
+		if shared, lender := state.shareFrom(s, s.host, 0); shared != nil {
+			s.conn, s.sharedFrom = shared, lender.ID
 		}
 	}
-	session.conn, session.shared = state.options.Dial(config), false
-	state.finishStartingConnection(session, automatic)
+	s.shared = s.conn != nil
+	if !s.shared && s.waitingFor == nil {
+		s.conn = state.options.Dial(config)
+	}
+}
+
+// A borrowed connection is ready immediately. No dial will wake this window.
+func (state *State) startBorrowedShell(session *Session) {
+	if status := session.conn.Status(); status.Version != session.version {
+		state.apply(session, status)
+	}
+	state.pump(session)
+}
+
+// freezeDialedSSHPolicy records the host-owned SSH policy this session is about
+// to dial, so shareFrom can match a standalone SFTP window or monitor source
+// against a live terminal transport dialed under the same policy.
+func (session *Session) freezeDialedSSHPolicy(host Host) {
+	session.dialedHostAuth = host.Auth
+	session.dialedHostIdentity = host.Identity
+	session.dialedHostCredential = host.Credential
+	session.dialedHostIdentitiesOnly = host.IdentitiesOnly
+	session.dialedAlgoMode, session.dialedAlgoList = host.savedAlgo()
+	session.sshOptions = host.SSHOptions.Clone()
 }
 
 // sshConfigFor is how to connect to an SSH host: its endpoint, identities and
@@ -533,8 +1093,26 @@ func (state *State) startConnectionMode(session *Session, host Host, automatic b
 // has no host to dial.
 func (state *State) sshConfigFor(session *Session, host Host) (config sshconn.Config, valid bool) {
 	config, route, valid := state.hostCatalog.sshConfigFor(host, session.host, state.connectionEnv(state.notifyFor(session)))
+	// A hardware security key signs through an agent. The window prepares one
+	// lazily, only when an identity turns out to be an sk-* key, and releases
+	// it with the connection.
+	config.SecurityKeyAgent = newSecurityKeyAgent(state).Agent
 	session.proxyRoute, session.jumpPath = route.proxyKey, route.jumpPath
+	session.jumpPolicies = route.jumpPolicies
+	// Freeze how this endpoint authenticates and which probes it allows, as the
+	// transport will: a later host edit, or another host at the same address,
+	// must not describe this dial after the fact.
+	session.authentication = config.Authentication[sshconn.Endpoint{Host: config.Host, Port: config.Port, User: config.User}]
+	session.interactiveOnly, session.deviceConsole = config.InteractiveOnly, config.DeviceConsole
 	return config, valid
+}
+
+func (state *State) reuseRouteFor(host Host) (connectionRoute, bool) {
+	if host.isLocal() || host.Protocol == protocolSerial || host.Protocol == protocolADB {
+		return connectionRoute{}, true
+	}
+	config, route, valid := state.hostCatalog.sshConfigFor(host, host, state.connectionEnv(nil))
+	return route, valid && (config.Proxy == nil || config.Proxy.Err == nil)
 }
 
 // connectionEnv is what resolving a connection needs that the catalog does not
@@ -545,25 +1123,82 @@ func (state *State) connectionEnv(notify func()) connectEnv {
 		Notify:                  notify,
 		ProxyLocked:             errors.New(state.messages.Tools.ProxyPasswordLocked),
 		ProxyCommandUnconfirmed: errors.New(state.messages.Tools.ProxyCommandUnconfirmed),
+		ProxyProfileUnconfirmed: errors.New(state.messages.ProxyProfiles.CommandUnconfirmed),
 	}
+	// The hook and the runtime check are installed for every connection. The
+	// check reads the current switch, so a connection opened before the switch
+	// was turned on can start tracing, and one opened while it was on stops
+	// tracing as soon as it is turned off.
+	env.SSHDebugLog = state.writeSSHDebugLog
+	env.SSHDebugEnabled = state.sshDebugLogEnabled
 	if state.secrets.vault != nil {
 		env.Passwords = state.secrets.vault
 	}
 	return env
 }
 
-// shareFrom opens a tab on the connection another tab of this window already
-// has to the same account through the same jumps, so a split or a second tab
-// needs no new handshake and no new password. It returns nil when there is no
-// such connection, or when the server will not lend it.
-func (state *State) shareFrom(session *Session, host Host) (Connection, *Session) {
+// writeSSHDebugLog records one redacted connection trace line. The text comes
+// only from sshconn's stage snapshots; the diagnostics report applies the
+// usual host, account and credential redaction when it exports the log.
+func (state *State) writeSSHDebugLog(format string, args ...any) {
+	if state.options.Log == nil {
+		return
+	}
+	fmt.Fprintf(state.options.Log, "ssh debug: "+format+"\n", args...)
+}
+
+// sshDebugLogEnabled reads the current switch, so turning detailed logging off
+// also stops connections that were already open when it was turned on.
+func (state *State) sshDebugLogEnabled() bool {
+	if state.sshDebugLogProcess != nil {
+		return state.sshDebugLogProcess.Load()
+	}
+	return state.sshDebugLog.Load()
+}
+
+func (session *Session) sameSSHPolicy(other *Session) bool {
+	return other.jumpPath == session.jumpPath && other.proxyRoute == session.proxyRoute &&
+		slices.EqualFunc(other.jumpPolicies, session.jumpPolicies, jumpPolicy.equal) &&
+		other.dialedAlgoMode == session.dialedAlgoMode && other.dialedAlgoList == session.dialedAlgoList &&
+		other.dialedHostAuth == session.dialedHostAuth && other.dialedHostIdentity == session.dialedHostIdentity &&
+		other.dialedHostCredential == session.dialedHostCredential && other.dialedHostIdentitiesOnly == session.dialedHostIdentitiesOnly &&
+		other.interactiveOnly == session.interactiveOnly && other.deviceConsole == session.deviceConsole &&
+		other.sshOptions.Equal(session.sshOptions) && other.authentication.Equal(session.authentication)
+}
+
+// shareFrom opens a session on the connection the pane a split repeats already
+// has to the same host through the same jumps, so the split needs no new
+// handshake, no new host-key check and no new password. It returns nil when
+// there is no such connection, or when the server will not lend it.
+//
+// Splits, file windows and monitors match the same saved host. A new terminal
+// tab has a separate opt-in rule (see shareTab), since some bastions bind
+// every channel to the first asset picked on that connection (#2164).
+//
+// The two sessions must also have dialed the same authentication policy. A
+// transport opened with a key is not a password login: lending it to a host
+// whose policy is a password would log that host in with a method it is not
+// configured for, and get past a server that refuses that method. The same
+// holds for the interactive-only policy: the probes are the destination's
+// question, and a transport dialed without them cannot start asking (no RTT,
+// no shell integration), while one dialed with them must not serve a host that
+// now refuses them.
+func (state *State) shareFrom(session *Session, host Host, only uint32) (Connection, *Session) {
 	address := state.sessionAddress(host)
+	if only == 0 {
+		only = session.splitFrom
+	}
 	for index := range state.sessions {
 		other := &state.sessions[index]
+		// A split borrows only the transport of the pane it repeats, and a
+		// multiplexer tab only that of the tab it was opened on.
+		if only != 0 && other.ID != only {
+			continue
+		}
 		// The saved host may have been edited since this transport was opened.
 		// Compare its dialed account/address, not the next connection's settings.
-		if other.ID == session.ID || other.conn == nil || other.Address != address ||
-			other.jumpPath != session.jumpPath || other.proxyRoute != session.proxyRoute {
+		if other.ID == session.ID || other.conn == nil || other.host.CatalogID != host.CatalogID || other.Address != address ||
+			!session.sameSSHPolicy(other) {
 			continue
 		}
 		lender, ok := other.conn.(sharer)
@@ -582,12 +1217,14 @@ func (state *State) shareFrom(session *Session, host Host) (Connection, *Session
 func (state *State) finishStartingConnection(session *Session, automatic bool) {
 	session.version = 0
 	session.phase = sshconn.PhaseConnecting
-	session.answered, session.otpSent = 0, false
+	session.answered, session.prompt, session.otpSent, session.round, session.passwordSaveChoice = 0, 0, nil, 0, false
+	session.exchange, session.seenExchange, session.factorAccepted = 0, 0, false
 	session.busy = true
 	session.tone = toneBusy
 	session.stage, session.since, session.finished = stageConnect, state.now(), 0
 	session.showLog, session.serverVersion, session.method = false, "", ""
 	session.err, session.shellFailed, session.keptAfterShell = nil, false, false
+	session.agentErr = nil
 	session.hostKey = sshconn.HostKeyInfo{}
 	if automatic {
 		state.recordConnectionEvent(session, connectionEventReconnectStarted, "")
@@ -603,6 +1240,9 @@ func (state *State) finishStartingConnection(session *Session, automatic bool) {
 		state.closeCompletionList()
 		t := session.term
 		t.shell, t.ended, t.live, t.inputSent, t.told = nil, false, false, false, toldNothing
+		t.focusKnown, t.focusReported = false, false
+		t.endedClean = false
+		t.noShellTold = false
 		t.resetFolderSync()
 		t.rx = t.rx[:0]
 		t.skippedEndpoint, t.skippedRole, t.skipsTold = sshconn.Endpoint{}, sshconn.EndpointTarget, 0
@@ -611,6 +1251,10 @@ func (state *State) finishStartingConnection(session *Session, automatic bool) {
 	}
 	state.describe(session)
 	session.term.find.refreshIfChanged(session.term.screen, state.messages, 0)
+	// A dial was just started; if it is the first live connection, the network
+	// path it is bound to has to be watched from here, before any status wakes
+	// the window.
+	state.syncLinkWatch()
 }
 
 // Wake applies connection changes to the UI state and moves shell output onto
@@ -618,9 +1262,37 @@ func (state *State) finishStartingConnection(session *Session, automatic bool) {
 // connection goroutine asked for, so Paint only ever reads state. It does
 // nothing for sessions whose status is unchanged and whose shell is quiet.
 func (state *State) Wake() {
-	defer state.flushLocalDirectories()
+	// Every session this pass pumps shares one window of parse time, and the
+	// pass ends with it; see pumpBudget.
+	state.pumpOpen = false
+	defer func() { state.pumpOpen = false }()
+	defer state.syncTerminalFocus()
+	state.drainAppLockResults()
+	if state.appAccessBlocked() {
+		// Keep connected programs moving while their screens are concealed. The
+		// regular pump bounds its backlog and suppresses interactive effects
+		// while locked; new shells and automation wait for the normal wake.
+		for i := range state.sessions {
+			s := &state.sessions[i]
+			if s.term != nil && s.term.shell != nil {
+				state.pump(s)
+			}
+			if s.transfer.phase == transferRunning || s.transfer.phase == transferClosing {
+				state.pumpSessionTransfer(s)
+			}
+		}
+		return
+	}
+	defer state.syncDesktopFullscreen()
+	defer state.syncMenuBar()
+	defer state.syncDesktopSleep()
+	defer state.flushTerminalDirectories()
+	defer state.syncLocalProxySessions()
+	defer state.syncDetachedModules()
 	state.adoptHistoryClear()
 	state.adoptCompletion()
+	state.pumpNoteLinks()
+	state.pumpRevealResults()
 	state.pumpFileWindows()
 	if state.syncPending {
 		state.syncPending = false
@@ -630,14 +1302,26 @@ func (state *State) Wake() {
 	}
 	if state.restorePending {
 		state.restorePending = false
+		state.resolvePreparedLocalSessions()
+		// Local shells first: they dial nothing, so they need not share the
+		// bound on how many connections one restore opens.
+		state.startRestoredLocalSessions()
 		state.connectRestoredSessions()
+		if state.options.InitialLocalTerminal == nil {
+			state.openStartupSessions()
+		}
 	}
+	state.applyLinkChange()
 	state.advanceReconnects()
 	state.pumpHostTest()
+	state.pollHostKeyDeployment()
 	state.probeLatency()
 	findNow := state.now()
+	var endedTabs []uint32
+	waiting := false
 	for index := range state.sessions {
 		session := &state.sessions[index]
+		waiting = waiting || session.waitingFor != nil
 		if session.conn != nil {
 			if status := session.conn.Status(); status.Version != session.version {
 				state.apply(session, status)
@@ -647,9 +1331,15 @@ func (state *State) Wake() {
 		state.pumpRemoteStats(session)
 		state.pumpDesktop(session)
 		state.pump(session)
+		state.checkPendingExec(session.term)
+		state.pumpCompletionPath(session)
+		state.advanceInjection(session, findNow)
+		state.advancePasteQueue(session, findNow)
 		state.runLoginCommand(session)
-		// A session-local charset notice changes the available character grid.
-		// Resize after parsing output, never reentrantly from an OSC callback.
+		state.runIdleKeepAlive(session, findNow)
+		// A session-local charset notice or auto-sized line-number gutter can
+		// change the available character grid. Resize after parsing output,
+		// never reentrantly from an OSC callback.
 		state.fitTerminal(session)
 		state.followTerminalDirectory(session)
 		if session.ID == state.activeSessionID && state.activeSection == sectionTerminal && state.monitorShown(state.deck.ActiveWorkspace()) {
@@ -662,7 +1352,20 @@ func (state *State) Wake() {
 			session.term.find.refreshIfChanged(session.term.screen, state.messages, findNow)
 			state.stepSelectionScroll(session.term, findNow)
 		}
+		// Collected rather than closed here: closing deletes the session this
+		// loop is walking.
+		if state.shouldCloseEndedSession(session) {
+			endedTabs = append(endedTabs, session.ID)
+		}
 	}
+	if waiting {
+		state.advanceTabShares()
+	}
+	for _, id := range endedTabs {
+		state.closeEndedSession(id)
+	}
+	state.refreshOutputAlerts(nil)
+	state.pumpForwardTunnels()
 	state.pumpForwards()
 	state.pumpTransfer()
 	defer state.syncShortcutCapture()
@@ -673,13 +1376,20 @@ func (state *State) Wake() {
 		state.scheduleUpdateCheck(state.update.firstDelay)
 	}
 	state.pumpSFTPConnections()
+	state.syncSFTPWindows()
+	state.wakeEmbeddedSFTPWindows()
 	state.pumpDashboard()
 	state.pumpSessionLogs()
 	state.showNextPrompt()
 	state.drainAI()
-	state.syncSFTPWindows()
+	state.advanceTabHover()
+	state.syncNoteWindows()
 	state.aiPumpCLILogin()
 	state.syncRemoteToolsWindows()
+	state.pumpExternalEdits()
+	// Sessions were created, ended, or moved into a retry above: the network
+	// watcher follows the live ones, so idle windows poll nothing.
+	state.syncLinkWatch()
 }
 
 // apply reads one status into a session: its dot, its busy flag, and the next
@@ -696,10 +1406,14 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 			session.autoRestore = false
 		}
 	}
+	if status.Phase == sshconn.PhaseConnected && status.EndpointRole != sshconn.EndpointProxyJump && !session.isLocal() {
+		state.rememberRecentConnection(session)
+	}
 	previousPhase := session.phase
 	session.version = status.Version
 	session.phase = status.Phase
-	session.attempt = status.Attempt
+	state.adoptAuthPrompt(session, status)
+	session.securityKey = status.SecurityKey
 	session.busy = false
 	session.hostKey = status.HostKey
 	session.questions = status.Questions
@@ -714,9 +1428,9 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 	if status.Method != "" {
 		session.method = status.Method
 	}
-	if status.System != sshconn.SystemUnknown && session.host.System != status.System {
-		state.setSessionSystem(session, status.System)
-	}
+	state.adoptSystem(session, status)
+	state.adoptProbesAnswered(session, status)
+	state.adoptProbeRefusal(session, status)
 	switch {
 	case status.EndpointRole == sshconn.EndpointProxyJump && status.Phase != sshconn.PhaseConnected:
 		session.stage = stageConnect
@@ -735,13 +1449,23 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 	}
 
 	if status.Err != nil && !session.disconnected {
-		session.err = status.Err
+		session.err, session.agentErr = status.Err, status.AgentErr
 		if errors.Is(status.Err, sshconn.ErrHostKeyChanged) && status.EndpointRole != sshconn.EndpointProxyJump {
 			session.stage = stageHostKey // refused while the key was being checked
 		}
 	}
+	// A late channel error after a disconnect belongs to the old
+	// transport. Let the reconnect policy coordinate the new attempt.
+	if session.tabShare != nil && (status.Phase == sshconn.PhaseClosed || status.Phase == sshconn.PhaseFailed) {
+		session.term.abandonShell()
+	}
 	state.recordConnectionStatus(session, previousPhase, status)
 	state.updateReconnect(session, status)
+	if status.Phase == sshconn.PhaseFailed || status.Phase == sshconn.PhaseClosed || session.reconnectPending {
+		if workspaceID, _, ok := state.deck.PaneForSession(layoutcore.SessionID(session.ID)); ok {
+			state.clearWorkspaceBroadcast(workspaceID)
+		}
+	}
 	// The retry policy has run: the journal can now tell a transient close that
 	// will be retried from a final one.
 	state.journalConnectionOutcome(session, status)
@@ -754,10 +1478,19 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 	case sshconn.PhaseConnected:
 		session.tone = toneOK
 		session.filledSecret = ""
+		session.inheritedPasswordName, session.inheritedPassword = "", ""
+		if session.typedPendingValue != "" {
+			session.typedPasswordName, session.typedPassword = session.typedPendingName, session.typedPendingValue
+			session.typedPendingName, session.typedPendingValue = "", ""
+		}
 		if previousPhase != sshconn.PhaseConnected {
 			state.tell(session, toldBanner, status)
 			state.sayStreamOpened(session)
 			state.startPendingForwards(session)
+			state.joinLocalProxy(session)
+			if session.host.AutoRecord {
+				state.startAutoRecording(session)
+			}
 		}
 		state.status = state.messages.StatusConnectedFmt + session.Title
 		if weak := status.Negotiated.Weak(); len(weak) > 0 && previousPhase != sshconn.PhaseConnected {
@@ -765,14 +1498,35 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 			state.status = fmt.Sprintf(state.messages.Tools.AlgoWeakFmt, strings.Join(weak, ", "))
 		}
 		// After the connected line: a saved or failed save is what the user needs to read.
+		session.passwordSaveChoice = false
 		state.rememberSecret(session)
-		if session.ID == state.activeSessionID {
-			state.ensureContextSFTP()
+		state.ensureSessionContextSFTP(session)
+		if previousPhase != sshconn.PhaseConnected {
+			state.autoOpenMonitor(session)
+		}
+		if w := state.sftpWorkspace; w != nil && !w.closed {
+			for _, tab := range w.allTabs() {
+				if !tab.isLocal() && !tab.ownsConnection && tab.sourceSessionID == session.ID {
+					tab.syncBorrowedConnection()
+				}
+			}
+		}
+		if previousPhase != sshconn.PhaseConnected && session.host.Protocol == protocolADB &&
+			session.host.AutoMirror && !session.mirrorOpened {
+			session.mirrorOpened = true
+			state.launchADBMirror(session.host)
 		}
 	case sshconn.PhaseClosed:
+		session.closeSSHBrowser()
+		session.stopRemoteLogs()
+		session.sudoCommands, session.sudoPassword = false, ""
 		state.endDesktop(session)
 		session.pendingSecretName, session.pendingSecretValue = "", ""
+		session.pendingCredentialHostID, session.pendingCredentialID = 0, ""
+		session.passwordSaveChoice = false
+		session.forgetTypedPassword()
 		state.stopSessionForwards(session.ID, true)
+		state.closeCompletionPath(session)
 		state.closeSFTP(session)
 		state.closeDisconnectedShell(session)
 		if status.Err != nil && !session.disconnected {
@@ -783,9 +1537,16 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 		}
 		state.tell(session, toldEnded, status)
 	case sshconn.PhaseFailed:
+		session.closeSSHBrowser()
+		session.stopRemoteLogs()
+		session.sudoCommands, session.sudoPassword = false, ""
 		state.endDesktop(session)
 		session.pendingSecretName, session.pendingSecretValue = "", ""
+		session.pendingCredentialHostID, session.pendingCredentialID = 0, ""
+		session.passwordSaveChoice = false
+		session.forgetTypedPassword()
 		state.stopSessionForwards(session.ID, true)
+		state.closeCompletionPath(session)
 		state.closeSFTP(session)
 		session.tone = toneFail
 		state.tell(session, toldEnded, status)
@@ -811,6 +1572,9 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 		} else {
 			state.openShell(session)
 		}
+		if previousPhase != sshconn.PhaseConnected {
+			state.muxConnected(session)
+		}
 	}
 	state.describe(session)
 
@@ -826,17 +1590,176 @@ func (state *State) closeDisconnectedShell(session *Session) {
 	if terminal == nil || terminal.shell == nil {
 		return
 	}
-	terminal.rx = terminal.shell.Drain(terminal.rx[:0])
-	if len(terminal.rx) > 0 {
-		terminal.recording.append(state.now(), terminalRecordingOutput, terminal.rx)
-		terminal.write(terminal.rx)
-		state.goLive(session)
+	// The transfer goroutine owns these bytes until it stops. Waiting here keeps
+	// a binary file off the screen; drawing it would ring the bell for every 0x07.
+	if session.transfer.loop != nil {
+		session.transfer.loop.stop()
+		session.transfer.ownsRead = false
 	}
+	pending := terminal.shell.Drain(terminal.rx[:0])
+	terminal.rx = terminal.rx[:0]
+	// These bytes belong to the transfer. Drawing them rings the bell for every
+	// 0x07 in a binary file, and that sound runs where the window cannot paint
+	// or read the other sessions.
+	if session.transfer.phase != transferNone && len(pending) > 0 {
+		pending = state.feedTransfer(session, pending)
+	}
+	if len(pending) > 0 || terminal.decoder != nil {
+		// The last read may end mid-character; decode and flush it before the
+		// shell goes away, so a trailing GB18030 character is not lost.
+		output := terminal.decodeRemote(pending)
+		output = append(output, terminal.flushRemoteDecoder()...)
+		// What a shell says while its integration is hidden is not meant for
+		// the user: the activation line's echo is among that output, and no
+		// ready marker can end the window now. What is still hidden is dropped,
+		// and only what follows a marker that did arrive is kept.
+		if terminal.injection.phase == injectionSuppressing {
+			rest, applied := state.applyInjection(session, output)
+			if !applied {
+				output = nil
+			} else {
+				output = rest
+			}
+		}
+		if len(output) > 0 {
+			state.recordShellOutput(session, output)
+			state.appendTerminalOutputLog(terminal, output)
+			terminal.write(output)
+			state.goLive(session)
+		}
+	}
+	// The shell is gone: an injection can never finish, and a command the
+	// assistant started can never report.
+	terminal.injection = terminalInjection{}
+	terminal.finishExec(endShell)
 	releaseShell(terminal.shell)
 	terminal.shell = nil
+	// As in shellEnded: the program that asked for mouse reports is gone.
+	terminal.screen.StopMouseReports()
+	terminal.stopIdleKeepAlive()
+	state.abortLoginOnDisconnect(session)
+	terminal.login = loginCommand{}
 	terminal.recording.stop()
+	state.stopTerminalOutputLog(terminal)
 	terminal.ended = true
+	terminal.pasteQueue = terminalPasteQueue{}
 	terminal.preedit = app.TextState{}
+	if state.modal == modalPasteReview && state.modalSession == session.ID {
+		state.closeModal()
+	}
+}
+
+// adoptSystem records the system a connection reported, for this tab, the saved
+// host and every other tab open on it.
+func (state *State) adoptSystem(session *Session, status sshconn.Status) {
+	if !shouldAdoptSystem(session.host.System, status.System, status.SystemProvisional) {
+		return
+	}
+	state.setSessionSystem(session, status.System)
+}
+
+// shouldAdoptSystem reports whether what a connection reported replaces what the
+// session already knew. A provisional report is the SSH banner's guess: it names
+// the distribution whose OpenSSH the host carries, so a derivative arrives as
+// its parent. Such a guess fills a blank and never replaces a system the host
+// has named itself, or a derivative would badge as its parent until the probe
+// answers and then flip back.
+func shouldAdoptSystem(known, reported sshconn.RemoteSystem, provisional bool) bool {
+	if reported == sshconn.SystemUnknown || reported == known {
+		return false
+	}
+	return !provisional || known == sshconn.SystemUnknown
+}
+
+// adoptProbeRefusal records what a refused command probe proves about the
+// host. A server that ended the connection around the probe permits only the
+// interactive session, so the host is confined to it and the retry opens a
+// shell without asking again. A server that refused exec on a live connection
+// only proved that command sessions are unavailable: it accepted the session
+// channel, so a file transport such as SFTP may still work. Such a host stops
+// background commands (ProbesRefused) and keeps file transfers.
+//
+// A server that has run one of the client's probes permits them, so a close
+// that follows a failed probe is the link's, not the server's: a poor network
+// ends connections in the middle of a probe just as a gateway does. Such a host
+// is never confined for it.
+func (state *State) adoptProbeRefusal(session *Session, status sshconn.Status) {
+	if !status.ProbeRefused || session.host.ProbesAnswered || !session.host.isSSH() || session.host.interactiveOnly() {
+		return
+	}
+	if status.ProbeRefusalEndedConnection {
+		state.setHostInteractiveOnly(session)
+		return
+	}
+	if session.host.ProbesRefused {
+		return
+	}
+	state.setHostProbesRefused(session)
+	if t := session.term; t != nil && !t.probeRefusalTold {
+		t.sayAbovePrompt(sgrWarn, state.messages.ConnProbesRefused)
+		t.probeRefusalTold = true
+	}
+}
+
+// setHostProbesRefused records on this tab, the saved host and every other tab
+// open on it that the server refused command probes without closing.
+func (state *State) setHostProbesRefused(session *Session) {
+	session.host.ProbesRefused = true
+	if session.HostID != 0 {
+		for index := range state.hosts {
+			if state.hosts[index].ID == session.HostID {
+				state.hosts[index].ProbesRefused = true
+				break
+			}
+		}
+		for index := range state.sessions {
+			if state.sessions[index].HostID == session.HostID {
+				state.sessions[index].host.ProbesRefused = true
+			}
+		}
+	}
+	state.save()
+}
+
+// adoptProbesAnswered records on the host that its server ran a command probe,
+// for this tab, the saved host and every other tab open on it.
+func (state *State) adoptProbesAnswered(session *Session, status sshconn.Status) {
+	if !status.ProbesAnswered || session.host.ProbesAnswered {
+		return
+	}
+	session.host.ProbesAnswered = true
+	if session.HostID != 0 {
+		for index := range state.hosts {
+			if state.hosts[index].ID == session.HostID {
+				state.hosts[index].ProbesAnswered = true
+				break
+			}
+		}
+		for index := range state.sessions {
+			if state.sessions[index].HostID == session.HostID {
+				state.sessions[index].host.ProbesAnswered = true
+			}
+		}
+	}
+	state.save()
+}
+
+func (state *State) setHostInteractiveOnly(session *Session) {
+	session.host.InteractiveOnly = true
+	if session.HostID != 0 {
+		for index := range state.hosts {
+			if state.hosts[index].ID == session.HostID {
+				state.hosts[index].InteractiveOnly = true
+				break
+			}
+		}
+		for index := range state.sessions {
+			if state.sessions[index].HostID == session.HostID {
+				state.sessions[index].host.InteractiveOnly = true
+			}
+		}
+	}
+	state.save()
 }
 
 func (state *State) setSessionSystem(session *Session, system sshconn.RemoteSystem) {
@@ -853,6 +1776,11 @@ func (state *State) setSessionSystem(session *Session, system sshconn.RemoteSyst
 				state.sessions[index].host.System = system
 			}
 		}
+	}
+	// Identification may arrive after the shell opens, including for other
+	// tabs already connected to the same saved host.
+	if state.terminalBottomRows > 0 {
+		state.fitTerminals()
 	}
 	state.save()
 }
@@ -892,30 +1820,53 @@ func formatEndpoint(endpoint sshconn.Endpoint) string {
 func (state *State) tellFailure(session *Session, status sshconn.Status) {
 	t, m := session.term, state.messages
 	switch {
-	case errors.Is(status.Err, sshconn.ErrHostKeyChanged):
+	case errors.Is(status.Err, sshconn.ErrHostKeyChanged) || errors.Is(status.Err, sshconn.ErrHostKeyRejected) && (status.HostKey.Type == rdpCertificateType || status.HostKey.Type == spiceCertificateType) && len(status.HostKey.Known) > 0:
 		t.say(sgrFail, m.ConnChangedTitle)
 		t.say("", "")
-		t.say("", fmt.Sprintf(m.ConnChangedBodyFmt, status.HostKey.Address))
+		if status.HostKey.Type == vncServerKeyType {
+			t.say("", state.vncKeyDescription(status.HostKey))
+		} else if status.HostKey.Type == spiceCertificateType {
+			t.say("", state.spiceCertificateDescription(status.HostKey))
+		} else {
+			t.say("", fmt.Sprintf(m.ConnChangedBodyFmt, status.HostKey.Address))
+		}
 		t.say("", "")
 		for _, known := range status.HostKey.Known {
 			t.say("", fmt.Sprintf(m.ConnChangedTrustedFmt, known))
 		}
 		t.say("", fmt.Sprintf(m.ConnChangedPresented, status.HostKey.Fingerprint))
 		t.say("", "")
-		t.say(sgrMuted, fmt.Sprintf(m.ConnChangedHintFmt, status.HostKey.File))
+		if status.HostKey.Type == vncServerKeyType || status.HostKey.Type == rdpCertificateType || status.HostKey.Type == spiceCertificateType {
+			t.say(sgrMuted, m.HostKeyForgetHint)
+		} else {
+			t.say(sgrMuted, fmt.Sprintf(m.ConnChangedHintFmt, status.HostKey.File))
+		}
 	case errors.Is(status.Err, sshconn.ErrHostKeyRejected):
 		t.say(sgrFail, m.ConnRejected)
 	case errors.Is(status.Err, sshconn.ErrCanceled):
 		t.say(sgrFail, m.ConnCanceled)
+	case errors.Is(status.Err, sshconn.ErrTooManyAuthAttempts):
+		t.say(sgrFail, m.ConnTooManyAuthAttempts)
 	case errors.Is(status.Err, sshconn.ErrAuthFailed):
+		if status.AgentErr != nil {
+			// The login offered the server nothing it could accept because
+			// the agent never supplied a key: saying the server refused the
+			// credentials would blame it for a key it never saw.
+			t.say(sgrFail, m.ConnAgentNoKey)
+			break
+		}
 		t.say(sgrFail, m.ConnAuthFailed)
 	default:
 		t.say(sgrFail, fmt.Sprintf(m.ConnFailedFmt, status.Err))
 	}
+	if status.ProbeRefused && session.host.interactiveOnly() && !t.probeRefusalTold {
+		t.say(sgrWarn, m.ConnProbeRefused)
+		t.probeRefusalTold = true
+	}
 	if session.reconnectPending {
 		t.say(sgrMuted, fmt.Sprintf(m.ConnReconnectWaitingFmt, session.reconnectAttempt, clockText(int64(reconnectDelay(session.reconnectAttempt)/time.Second))))
 	} else {
-		t.say(sgrMuted, m.SessionReconnectHint)
+		t.say(sgrMuted, state.endedHint(session))
 	}
 }
 
@@ -935,33 +1886,31 @@ func bannerLines(banner string) []string {
 	return lines
 }
 
-// promptKey identifies one question a connection asked, so an answered one is
-// not shown again and a repeated password prompt is.
-func promptKey(phase sshconn.Phase, attempt int, identity string, endpoint sshconn.Endpoint, role sshconn.EndpointRole) uint64 {
-	var kind uint64
-	switch phase {
-	case sshconn.PhaseHostKeyPrompt:
-		kind = 1
-	case sshconn.PhasePasswordPrompt:
-		kind = 2
-	case sshconn.PhaseKeyPassphrasePrompt:
-		kind = 3
-	default:
+// adoptAuthPrompt copies the authentication prompt identity. A new endpoint
+// starts that tracking over, so a jump host's accepted password is not treated
+// as the target's. Prompt is the published question; exchange is the
+// authentication exchange that question belongs to.
+func (state *State) adoptAuthPrompt(session *Session, status sshconn.Status) {
+	if status.Endpoint.Host != "" && (status.Endpoint != session.endpoint || status.EndpointRole != session.role) {
+		session.factorAccepted = false
+		session.seenExchange = 0
+	}
+	session.attempt = status.Attempt
+	session.round = status.Round
+	session.exchange = status.Exchange
+	session.prompt = status.Prompt
+}
+
+// promptKey identifies the question a session is waiting on, so an answered one
+// is not shown again and the next one is. The connection numbers its prompts:
+// their contents are not enough to tell them apart, because a server may accept
+// one method as a partial success and ask its second factor through another,
+// whose attempt and round both start again at 1.
+func promptKey(phase sshconn.Phase, prompt uint64) uint64 {
+	if prompt == 0 || !isPromptPhase(phase) {
 		return 0
 	}
-	hash := uint64(1469598103934665603)
-	mix := func(value string) {
-		for index := 0; index < len(value); index++ {
-			hash ^= uint64(value[index])
-			hash *= 1099511628211
-		}
-	}
-	mix(identity)
-	mix(endpoint.Host)
-	mix(endpoint.User)
-	hash ^= uint64(endpoint.Port) | uint64(role)<<16 | uint64(attempt&0xff)<<24 | kind<<32
-	hash *= 1099511628211
-	return hash
+	return prompt
 }
 
 // showNextPrompt opens the dialog for the first unanswered question, unless
@@ -977,7 +1926,7 @@ func (state *State) showNextPrompt() {
 		return
 	}
 	for session := range state.connectionSessions() {
-		key := promptKey(session.phase, session.attempt, session.identity, session.endpoint, session.role)
+		key := promptKey(session.phase, session.prompt)
 		if session.conn == nil || key == 0 || key == session.answered {
 			continue
 		}
@@ -996,6 +1945,12 @@ func (state *State) showNextPrompt() {
 			state.hostKeyDescription = fmt.Sprintf(state.messages.HostKeyDescriptionFmt, session.hostKey.Address)
 			if session.hostKey.Type == rdpCertificateType {
 				state.hostKeyDescription = state.rdpCertificateDescription(session.hostKey)
+			} else if session.hostKey.Type == spiceCertificateType {
+				state.hostKeyDescription = state.spiceCertificateDescription(session.hostKey)
+			} else if session.hostKey.Type == vncServerKeyType {
+				state.hostKeyDescription = state.vncKeyDescription(session.hostKey)
+			} else if session.hostKey.Changed {
+				state.hostKeyDescription = fmt.Sprintf(state.messages.HostKeyChangedDescriptionFmt, session.hostKey.Address)
 			}
 		case sshconn.PhasePasswordPrompt:
 			state.modal = modalPassword
@@ -1010,7 +1965,7 @@ func (state *State) showNextPrompt() {
 					state.keyPassphraseError = state.messages.PasswordSavedRefused
 				}
 			}
-			state.keyPassphraseDescription = fmt.Sprintf(state.messages.KeyPassphraseDescriptionFmt, filepath.Base(session.identity))
+			state.keyPassphraseDescription = fmt.Sprintf(state.messages.KeyPassphraseDescriptionFmt, state.identityLabel(session.identity))
 		}
 		state.raiseSFTPAuthentication(session)
 		return
@@ -1020,9 +1975,12 @@ func (state *State) showNextPrompt() {
 		state.modalSession = state.clipboardRequest.sessionID
 		return
 	}
-	if state.transfer.phase == transferOffered {
+	for index := range state.sessions {
+		if state.sessions[index].transfer.phase != transferOffered || state.sessions[index].transfer.choosesDirectly() {
+			continue
+		}
 		state.modal = modalFileTransfer
-		state.modalSession = state.transfer.sessionID
+		state.modalSession = state.sessions[index].ID
 		return
 	}
 	if state.update.offer {
@@ -1034,20 +1992,55 @@ func (state *State) showNextPrompt() {
 }
 
 func (state *State) closeModal() {
+	if state.modal == modalThemeEditor {
+		state.themeEditor = themeEditorState{}
+	}
+	if state.modal == modalAppLock {
+		state.lockUI.formFields = [3]appLockFormField{}
+		state.lockUI.formCount = 0
+		state.lockUI.error = ""
+	}
+	returnToPicker := state.commandPalette.returnToPicker &&
+		(state.modal == modalSnippetDelete || state.modal == modalSnippetMoveGroup || state.modal == modalSnippetGroupRename || state.modal == modalSnippetGroupDelete)
+	returnToRules := state.ruleManager.returning && (state.modal == modalHighlightRule || state.modal == modalAutofillRule || state.modal == modalDeleteRule)
+	returnToSnippetGroups := state.snippetGroups.returning && (state.modal == modalSnippetGroupRename || state.modal == modalSnippetGroupDelete)
+	returnToHost := state.modal == modalCredential && state.credentialReturn != modalNone
+	returnToHostFromVault := state.modal == modalVaultForget && state.secrets.forgetReturn != modalNone
+	if state.modal == modalRuleManager {
+		state.ruleManager = ruleManagerUI{}
+	}
+	if state.modal == modalSnippetGroups {
+		state.snippetGroups = snippetGroupsUI{}
+	}
+	if state.modal == modalSnippetMoveGroup {
+		state.snippets.moveModal = snippetMoveGroupModal{}
+	}
+	if state.modal == modalSnippetVariables {
+		state.snippetPrompt = snippetPromptState{}
+	}
 	if state.modal == modalTerminalInput {
 		state.inputConfirmation = terminalInputConfirmation{}
 	}
-	if state.modal == modalDashboard {
-		state.dashboard.editor.order.Cancel()
+	if state.modal == modalPasteReview {
+		state.pasteReview = pasteReviewUI{}
+	}
+	if state.modal == modalAgentHosts {
+		state.ai.cfg.agentHostsView = agentHostsViewUI{}
 	}
 	if state.modal == modalDashboardAdd {
 		state.dashboard.addHosts = nil
 	}
-	if state.modal == modalToolbarSettings {
-		state.toolbarEditor.list.Cancel()
+	if state.modal == modalSidebarSettings {
+		state.sidebarEditor = sidebarSettingsUI{}
+	}
+	if state.modal == modalModuleWindows {
+		state.closeModuleWindowsDialog()
 	}
 	if state.modal == modalSFTPColumns {
-		state.sftpColumnEditor.list.Cancel()
+		state.sftpColumnEditor = sftpColumnSettingsUI{}
+	}
+	if state.modal == modalSudoSFTP {
+		state.sudoSFTP = sudoSFTPDialog{}
 	}
 	if state.modal == modalRemoteClipboard {
 		state.clipboardRequest = remoteClipboardRequest{}
@@ -1055,17 +2048,73 @@ func (state *State) closeModal() {
 	if state.modal == modalAutofillConfirm {
 		state.autofillRules.ask = autofillAsk{}
 	}
+	if state.modal == modalFontPicker {
+		state.closeFontPickerPage()
+	}
 	if state.modal == modalDeleteRule {
 		state.ruleDelete = ruleDelete{}
 	}
+	if state.modal == modalCredential {
+		state.credentialForm = credentialUI{} // the password does not stay in the form
+	}
+	if state.modal == modalProxyProfile {
+		// The password does not stay in the form; the test generation does, so a
+		// late result cannot land in the next dialog.
+		state.proxyProfileForm = proxyProfileUI{testRun: state.proxyProfileForm.testRun}
+	}
+	if state.modal == modalWorkspaceDraft {
+		state.workspaceDraft.reset()
+	}
+	if state.modal == modalWorkspaceSave {
+		state.workspaceSave = workspaceSave{}
+	}
+	if state.modal == modalWorkspaceTemplateDelete {
+		state.workspaceTemplateDelete = workspaceTemplateDelete{}
+	}
+	if state.modal == modalLocalProxy {
+		state.localProxyUI = localProxyUI{}
+	}
+	if state.modal == modalRecordingPlayback {
+		state.playback = nil
+	}
+	if state.modal == modalUpdate {
+		if state.update.checking {
+			state.update.checkSerial++
+			state.update.checking = false
+		}
+	}
 	state.modal = modalNone
+	if returnToPicker {
+		state.commandPalette.returnToPicker = false
+		state.modal = modalCommandPalette
+		state.rebuildCommandPalette()
+	}
+	if returnToRules {
+		state.modal = modalRuleManager
+		state.ruleManager.returning = false
+		state.ruleManager.list = nil
+	}
+	if returnToSnippetGroups {
+		state.modal = modalSnippetGroups
+		state.snippetGroups.returning = false
+	}
+	if returnToHost {
+		state.modal = state.credentialReturn
+		state.credentialReturn = modalNone
+	}
+	if returnToHostFromVault {
+		state.modal = state.secrets.forgetReturn
+		state.secrets.forgetReturn = modalNone
+	}
 	state.modalSession = 0
 	state.reveal.reset()
 	state.passwordFields = nil
-	state.passwordRects = nil
-	state.passwordBoxes = nil
+	state.passwordInputs = nil
 	state.passwordQuestions = nil
 	state.passwordError = ""
+	state.passwordCredential = ""
+	state.passwordCredentialOpen = false
+	state.passwordCredentialAnchor = gfx.Rect{}
 	state.keyPassphrase = text.Editor{}
 	state.keyPassphraseError = ""
 	state.secrets.unlock = text.Editor{}
@@ -1086,22 +2135,32 @@ func (state *State) promptSession() *Session {
 			return &state.sessions[index]
 		}
 	}
-	if w := state.sftpWindows[state.modalSession]; w != nil && w.ownsConnection && !w.closed {
-		return &w.session
+	if tunnel := state.forwardTunnelByID(state.modalSession); tunnel != nil && !tunnel.closed {
+		return &tunnel.session
+	}
+	if w := state.sftpWorkspace; w != nil && !w.closed {
+		for _, tab := range w.allTabs() {
+			if !tab.isLocal() && tab.ownsConnection && tab.session.ID == state.modalSession {
+				return &tab.session
+			}
+		}
+	}
+	if session := state.dedicatedFileSession(state.modalSession); session != nil {
+		return session
 	}
 	return nil
 }
 
 // answered records that the open prompt was handled and moves on.
 func (state *State) answered(session *Session) {
-	session.answered = promptKey(session.phase, session.attempt, session.identity, session.endpoint, session.role)
+	session.answered = promptKey(session.phase, session.prompt)
 	state.closeModal()
 	state.showNextPrompt()
 }
 
 // clickHostKey handles the host-key dialog. Dismissing it rejects the key:
 // silence must never mean trust.
-func (state *State) clickHostKey(id ui.ID) {
+func (state *State) clickHostKey(id gfx.ID) {
 	session := state.promptSession()
 	if session == nil || session.conn == nil {
 		state.closeModal()
@@ -1110,6 +2169,11 @@ func (state *State) clickHostKey(id ui.ID) {
 	switch id {
 	case hitHostKeyTrust:
 		session.conn.TrustHostKey(true)
+	case hitHostKeyForget:
+		if !state.forgetServerIdentity(session) {
+			return
+		}
+		session.conn.RejectHostKey()
 	case hitHostKeyOnce:
 		session.conn.TrustHostKey(false)
 	case hitHostKeyReject, hitHostKeyClose, hitHostKeyDismiss:
@@ -1120,15 +2184,18 @@ func (state *State) clickHostKey(id ui.ID) {
 	state.answered(session)
 }
 
-// clickPassword handles the password dialog. Dismissing it cancels the
-// connection.
-func (state *State) clickPassword(id ui.ID) {
+// clickPassword handles the password dialog. Cancel and the close button
+// cancel the connection.
+func (state *State) clickPassword(id gfx.ID) {
+	if state.clickPasswordCredential(id) {
+		return
+	}
 	switch id {
 	case hitPasswordSave:
 		state.secrets.save = !state.secrets.save
 	case hitPasswordSubmit:
 		state.submitPassword()
-	case hitPasswordCancel, hitPasswordClose, hitPasswordDismiss:
+	case hitPasswordCancel, hitPasswordClose:
 		session := state.promptSession()
 		if session != nil && session.conn != nil {
 			session.conn.Cancel()
@@ -1139,7 +2206,7 @@ func (state *State) clickPassword(id ui.ID) {
 	}
 }
 
-func (state *State) clickKeyPassphrase(id ui.ID) {
+func (state *State) clickKeyPassphrase(id gfx.ID) {
 	switch id {
 	case hitKeyPassphraseSave:
 		state.secrets.save = !state.secrets.save

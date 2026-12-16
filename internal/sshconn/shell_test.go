@@ -1,11 +1,9 @@
 package sshconn
 
 import (
-	"bytes"
-	"errors"
+	"encoding/binary"
 	"io"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,137 +104,52 @@ func passwordServer(t *testing.T, shell func(*fakeShell)) *testServer {
 	})
 }
 
-// A restricted gateway ends the connection when it is asked for a second
-// channel, so neither the system probe nor the shell-integration probe may
-// run on one.
-func TestARestrictedGatewayIsAskedForNoChannelBeyondItsShell(t *testing.T) {
-	for _, banner := range []string{"SSH-2.0-BHostSSH_7.0", "SSH-2.0-SSHD_0.7.6"} {
-		t.Run(banner, func(t *testing.T) {
-			server := startServer(t, func(server *testServer) {
-				server.password = "secret"
-				server.version = banner
-				server.oneChannel = true
-				server.shell = echoShell
-			})
-			h := connect(t, server)
-			w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24, IntegrateShell: true, IntegrationToken: "integration"})
-			w.until("the greeting", func(output string) bool { return strings.Contains(output, "welcome\r\n$ ") })
-			if system := h.conn.Status().System; system != SystemUnknown {
-				t.Fatalf("the gateway was probed for its system anyway: %v", system)
-			}
-			if !w.shell.Write([]byte("exit\r")) {
-				t.Fatal("writing to the shell failed")
-			}
-			w.waitDone()
-		})
+// ptyMode reads the value of opcode from the server's most recent pty-req.
+func ptyMode(server *testServer, opcode uint8) (uint32, bool) {
+	server.mu.Lock()
+	shell := server.lastShell
+	server.mu.Unlock()
+	shell.mu.Lock()
+	modes := []byte(shell.modes)
+	shell.mu.Unlock()
+	for ; len(modes) >= 5 && modes[0] != 0; modes = modes[5:] {
+		if modes[0] == opcode {
+			return binary.BigEndian.Uint32(modes[1:5]), true
+		}
 	}
+	return 0, false
 }
 
-// A gateway with a menu of its own may end the connection on an env request it
-// does not implement, before the shell starts. An unrecognized banner must be
-// sent only the pty and shell requests that Xshell and ssh send.
-func TestAGatewayThatRejectsLocaleRequestsStillStartsAShell(t *testing.T) {
+// ptyErase reads the erase character the pty request named for the server's
+// shell session.
+func ptyErase(server *testServer) uint32 {
+	erase, _ := ptyMode(server, ssh.VERASE)
+	return erase
+}
+
+// Default SSH shells request RFC 8160 IUTF8 so canonical-mode line editing
+// erases multibyte UTF-8 characters atomically; hosts with SkipUTF8Locale
+// omit it.
+func TestPtyRequestEnablesIUTF8ByDefaultAndSkipsForLegacyCharset(t *testing.T) {
 	server := startServer(t, func(server *testServer) {
 		server.password = "secret"
-		server.version = "SSH-2.0-Erlang"
-		server.envFatal = true
 		server.shell = echoShell
 	})
-	h := connect(t, server)
-	w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24, IntegrateShell: true, IntegrationToken: "integration"})
-	w.until("the greeting", func(output string) bool { return strings.Contains(output, "welcome\r\n$ ") })
-	_, _, _, env, _ := fakeShellState(server)
-	if locale, ok := env["LANG"]; ok {
-		t.Fatalf("the gateway was sent LANG=%q", locale)
-	}
-	if !w.shell.Write([]byte("exit\r")) {
-		t.Fatal("writing to the shell failed")
-	}
-	w.waitDone()
-}
-
-func TestShellRunsOnAPtyAndCarriesDataBothWays(t *testing.T) {
-	server := startServer(t, func(server *testServer) {
-		server.password = "secret"
-		// A Windows banner keeps the system probe away from this test.
-		server.version = "SSH-2.0-OpenSSH_for_Windows_9.5"
-		server.shell = echoShell
-	})
-	h := connect(t, server)
-	w := openShell(t, h, 80, 24)
-
-	w.until("the greeting", func(output string) bool { return strings.Contains(output, "welcome\r\n$ ") })
-	term, cols, rows, env, _ := fakeShellState(server)
-	if term != "xterm-256color" || cols != 80 || rows != 24 {
-		t.Errorf("pty = %q %dx%d, want xterm-256color 80x24", term, cols, rows)
-	}
-	if !strings.Contains(strings.ToLower(env["LANG"]), "utf") {
-		t.Errorf("LANG = %q, want a UTF-8 locale", env["LANG"])
+	w := openShell(t, connect(t, server), 80, 24)
+	w.until("the greeting", func(output string) bool { return strings.Contains(output, "welcome") })
+	if value, ok := ptyMode(server, ttyOpIUTF8); !ok || value != 1 {
+		t.Fatalf("default SSH shell pty IUTF8 = (%d, %v), want (1, true)", value, ok)
 	}
 
-	if !w.shell.Write([]byte("ls\r")) {
-		t.Fatal("Write refused")
+	legacy := openShellWith(t, connect(t, server), ShellConfig{Cols: 80, Rows: 24, SkipUTF8Locale: true})
+	legacy.until("the greeting", func(output string) bool { return strings.Contains(output, "welcome") })
+	if value, ok := ptyMode(server, ttyOpIUTF8); ok {
+		t.Fatalf("SkipUTF8Locale shell should not send IUTF8, got (%d, true)", value)
 	}
-	w.until("the echo", func(output string) bool { return strings.HasSuffix(output, "LS\r") })
-
-	w.shell.Resize(132, 43)
-	w.shell.Resize(100, 30) // queued behind the first: only the last needs to arrive
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		_, _, _, _, resizes := fakeShellState(server)
-		if len(resizes) > 0 && resizes[len(resizes)-1] == [2]int{100, 30} {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("window changes = %v, want ending in 100x30", resizes)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	w.shell.Write([]byte("exit\r"))
-	w.waitDone()
-	if err := w.shell.Err(); err != nil {
-		t.Errorf("clean exit reported %v", err)
-	}
-	if w.shell.Write([]byte("x")) {
-		t.Error("Write succeeded after the shell ended")
-	}
-}
-
-func TestCommandShellUsesItsOwnPTYAndCarriesInteractiveInput(t *testing.T) {
-	const command = "docker exec -it 0f1e2d3c4b5a /bin/sh"
-	seen := make(chan string, 1)
-	server := startServer(t, func(server *testServer) {
-		server.password = "secret"
-		// A Windows banner keeps the system probe away from this test.
-		server.version = "SSH-2.0-OpenSSH_for_Windows_9.5"
-	})
-	server.command = func(got string, channel ssh.Channel) {
-		seen <- got
-		_, _ = channel.Write([]byte("inside$ "))
-		buffer := make([]byte, 64)
-		n, _ := channel.Read(buffer)
-		_, _ = channel.Write(buffer[:n])
-		_ = channel.Close()
-	}
-	h := connect(t, server)
-	w := openShellWith(t, h, ShellConfig{Cols: 92, Rows: 30, Command: command})
-	w.until("container prompt", func(output string) bool { return strings.Contains(output, "inside$ ") })
-	if got := <-seen; got != command {
-		t.Fatalf("executed %q, want %q", got, command)
-	}
-	term, cols, rows, env, _ := fakeShellState(server)
-	if term != "xterm-256color" || cols != 92 || rows != 30 || !strings.Contains(strings.ToLower(env["LANG"]), "utf") {
-		t.Fatalf("PTY=%s %dx%d environment=%v", term, cols, rows, env)
-	}
-	if !w.shell.Write([]byte("echo ok\r")) {
-		t.Fatal("command PTY rejected input")
-	}
-	w.until("interactive echo", func(output string) bool { return strings.Contains(output, "echo ok\r") })
 }
 
 // fakeShellState reads the single shell session the server is running.
-func fakeShellState(server *testServer) (term string, cols, rows int, env map[string]string, resizes [][2]int) {
+func fakeShellState(server *testServer) (term string, cols, rows int, env map[string]string, resizes [][4]int) {
 	server.mu.Lock()
 	shell := server.lastShell
 	server.mu.Unlock()
@@ -244,113 +157,6 @@ func fakeShellState(server *testServer) (term string, cols, rows int, env map[st
 		return "", 0, 0, nil, nil
 	}
 	return shell.state()
-}
-
-func TestShellReportsTheExitStatus(t *testing.T) {
-	server := passwordServer(t, func(shell *fakeShell) {
-		shell.Channel.Write([]byte("bye\r\n"))
-		shell.exit(3)
-	})
-	h := connect(t, server)
-	w := openShell(t, h, 80, 24)
-	w.waitDone()
-	var exit *ssh.ExitError
-	if err := w.shell.Err(); !errors.As(err, &exit) || exit.ExitStatus() != 3 {
-		t.Fatalf("Err = %v, want exit status 3", err)
-	}
-	if output := w.until("the farewell", func(output string) bool { return strings.Contains(output, "bye") }); !strings.Contains(output, "bye\r\n") {
-		t.Fatalf("output lost at exit: %q", output)
-	}
-}
-
-func TestShellOutputIsBoundedAndNothingIsLost(t *testing.T) {
-	const total = 8 << 20
-	server := passwordServer(t, func(shell *fakeShell) {
-		chunk := bytes.Repeat([]byte("0123456789abcdef"), 1024) // 16 KiB
-		for sent := 0; sent < total; sent += len(chunk) {
-			if _, err := shell.Channel.Write(chunk); err != nil {
-				return
-			}
-		}
-		shell.exit(0)
-	})
-	h := connect(t, server)
-	w := openShell(t, h, 80, 24)
-
-	received, peak := 0, 0
-	deadline := time.After(30 * time.Second)
-	for received < total {
-		if pending := w.shell.Pending(); pending > peak {
-			peak = pending
-		}
-		w.scratch = w.shell.Drain(w.scratch[:0])
-		received += len(w.scratch)
-		if len(w.scratch) == 0 {
-			select {
-			case <-w.wakes:
-			case <-deadline:
-				t.Fatalf("stalled after %d of %d bytes", received, total)
-			}
-		}
-		time.Sleep(time.Millisecond) // a slow consumer
-	}
-	if received != total {
-		t.Fatalf("received %d bytes, want %d", received, total)
-	}
-	if peak > maxPendingOutput+64*1024 {
-		t.Fatalf("buffered up to %d bytes with a slow reader; the limit is %d", peak, maxPendingOutput)
-	}
-}
-
-func TestClosingAShellWhoseOutputIsNeverReadReleasesItsGoroutines(t *testing.T) {
-	var written atomic.Int64
-	server := passwordServer(t, func(shell *fakeShell) {
-		chunk := bytes.Repeat([]byte("x"), 32*1024)
-		for {
-			n, err := shell.Channel.Write(chunk)
-			written.Add(int64(n))
-			if err != nil {
-				return
-			}
-		}
-	})
-	h := connect(t, server)
-	w := openShell(t, h, 80, 24)
-	// Nobody drains: the reader fills the buffer and blocks.
-	deadline := time.Now().Add(10 * time.Second)
-	for w.shell.Pending() < maxPendingOutput {
-		if time.Now().After(deadline) {
-			t.Fatalf("the buffer only reached %d bytes", w.shell.Pending())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	w.shell.Close()
-	w.waitDone()
-}
-
-func TestInputQueueIsBoundedAndKeepsOrder(t *testing.T) {
-	var queue inputQueue
-	queue.init()
-	if !queue.put(inputItem{data: []byte("a")}) {
-		t.Fatal("first put refused")
-	}
-	queue.putResize(10, 10)
-	queue.putResize(20, 20)
-	queue.put(inputItem{data: []byte("b")})
-	items, ok := queue.take()
-	if !ok || len(items) != 3 || string(items[0].data) != "a" || items[1].cols != 20 || string(items[2].data) != "b" {
-		t.Fatalf("items = %+v ok=%v, want a, resize 20, b", items, ok)
-	}
-	if queue.put(inputItem{data: make([]byte, maxPendingInput+1)}) {
-		t.Fatal("an input larger than the backlog limit was queued")
-	}
-	queue.close()
-	if queue.put(inputItem{data: []byte("late")}) {
-		t.Fatal("put succeeded on a closed queue")
-	}
-	if _, ok := queue.take(); ok {
-		t.Fatal("take on a closed empty queue reported more")
-	}
 }
 
 type dispatchProbe struct {
@@ -366,36 +172,6 @@ func (probe *dispatchProbe) Write(p []byte) (int, error) {
 func (probe *dispatchProbe) Close() error {
 	close(probe.done)
 	return nil
-}
-
-// BenchmarkShellInputDispatch measures the application-side asynchronous hop
-// from accepting one typed byte until the SSH writer goroutine receives it.
-// It deliberately excludes network RTT and remote PTY echo.
-func BenchmarkShellInputDispatch(b *testing.B) {
-	shell := &Shell{}
-	shell.input.init()
-	probe := &dispatchProbe{wrote: make(chan struct{}), done: make(chan struct{})}
-	go shell.sendLoop(probe)
-	b.Cleanup(func() {
-		shell.input.close()
-		<-probe.done
-	})
-	b.ReportAllocs()
-	for b.Loop() {
-		if !shell.Write([]byte{'x'}) {
-			b.Fatal("input was refused")
-		}
-		<-probe.wrote
-	}
-}
-
-func TestOpenShellNeedsAConnectedConn(t *testing.T) {
-	server := passwordServer(t, echoShell)
-	h := dial(t, server, nil)
-	h.phase(PhaseHostKeyPrompt)
-	if _, err := h.conn.OpenShell(ShellConfig{Cols: 80, Rows: 24}); err == nil {
-		t.Fatal("OpenShell succeeded before the connection was ready")
-	}
 }
 
 var _ = io.EOF

@@ -124,6 +124,10 @@ func (b *base) abort(err error) {
 	}
 }
 
+// Abort ends the transfer because its bytes could not be delivered to the
+// other end: a cancellation the terminal would not carry is not worth writing.
+func (b *base) Abort(err error) { b.fail(err) }
+
 // cancelled counts a CAN byte and reports whether two in a row have arrived.
 func (b *base) cancelled(value byte) bool {
 	if value != can {
@@ -159,6 +163,9 @@ func plainName(name string) string {
 // the time and mode in octal.
 func parseFileInfo(data []byte) zmodem.FileInfo {
 	name, rest, _ := strings.Cut(string(data), "\x00")
+	// The block is padded with NULs after the fields, which strings.Fields
+	// would keep on the last one.
+	rest, _, _ = strings.Cut(rest, "\x00")
 	info := zmodem.FileInfo{Name: plainName(name), Size: -1}
 	fields := strings.Fields(rest)
 	if len(fields) > 0 {

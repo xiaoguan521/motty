@@ -43,8 +43,8 @@ func checkInvariants(t testing.TB, term *Terminal) {
 	if term.view < 0 || term.view > term.histCount {
 		t.Fatalf("view offset %d with %d history lines", term.view, term.histCount)
 	}
-	if term.histBudget > 0 && term.histBytes > term.histBudget {
-		t.Fatalf("history holds %d bytes, budget %d", term.histBytes, term.histBudget)
+	if term.histBytes > term.historyBudget() {
+		t.Fatalf("history holds %d bytes, budget %d", term.histBytes, term.historyBudget())
 	}
 	for i := 0; i < term.histCount; i++ {
 		checkLine(t, term.histAt(i), -1)
@@ -64,6 +64,19 @@ func checkLine(t testing.TB, l *line, cols int) {
 	t.Helper()
 	if l.hyperlinks != nil && len(*l.hyperlinks) != len(l.cells) {
 		t.Fatalf("%d hyperlink cells for %d text cells", len(*l.hyperlinks), len(l.cells))
+	}
+	if l.used < 0 || l.used > len(l.cells) {
+		t.Fatalf("used %d outside %d cells", l.used, len(l.cells))
+	}
+	for x := l.used; x < len(l.cells); x++ {
+		if l.cells[x] != (Cell{}) {
+			t.Fatalf("cell %d past used %d is not blank: %+v", x, l.used, l.cells[x])
+		}
+		// pushHistory trims on a blank cell and an empty link slot, so a link
+		// left past used would be trimmed away without this check.
+		if l.hyperlinkAt(x) != 0 {
+			t.Fatalf("hyperlink %d past used %d is set", x, l.used)
+		}
 	}
 	for x, c := range l.cells {
 		if c.Attr&WideHead != 0 {
@@ -128,6 +141,7 @@ var corpus = []string{
 	"\x1b]0;" + strings.Repeat("✳АМНП😀", maxOSC) + "\x07\x1b]2;recovered\x07",
 	"\x1b]8;id=docs;https://example.test/文档\x1b\\linked text\x1b]8;;\x07",
 	"\x1b]52;c;SGVsbG8sIOS4lueVjA==\x07",
+	"\x1b]777;motty-suggestion;owner;#d3aa8d\x07prompt $ git\x1b[38;2;211;170;141m status\x1b[0m",
 	"tab\tseparated\tvalues\r\n\x1b[2Kcleared\r\n",
 	"e\u0301 combining and \U0001F600 emoji\r\n",
 	"\x1b(0lqqqk\x1b(B\r\n\x1b[3@ins\x1b[2Pdel\x1b[5Xech\r\n",
@@ -232,6 +246,8 @@ func FuzzWrite(f *testing.F) {
 		f.Add([]byte(s), uint8(10), uint8(5))
 	}
 	f.Add([]byte("\x1b[?1049h\x1b[38:2::1:2:3m\x1b]0;t\x07世\u0301"), uint8(3), uint8(2))
+	// C1 controls written as UTF-8 code points, which a prompt may carry.
+	f.Add([]byte("\u009b1m\u009d0;t\u009c\u0085\u0084\u008d\u0090q\u009c\u009fG\u009c"), uint8(20), uint8(4))
 	f.Fuzz(func(t *testing.T, data []byte, cols, rows uint8) {
 		term := New(int(cols%40)+1, int(rows%15)+1, 10)
 		term.SetReply(func([]byte) {})

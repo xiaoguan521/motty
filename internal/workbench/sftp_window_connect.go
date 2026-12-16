@@ -5,35 +5,57 @@ import (
 	"motty/internal/sshconn"
 )
 
-// A host-menu connection has no terminal, pane or persisted session. SSH's
-// existing authentication dialogs and vault still own host trust and secrets.
+// openHostSFTPWindow routes a Hosts-page "Files" action into the single pinned
+// top SFTP workspace tab. If the host is already open in either pane it focuses
+// that tab; otherwise it opens a new tab (reusing any live terminal connection
+// to that host when present, or dialing an owned SSH connection).
 func (state *State) openHostSFTPWindow(host Host) {
-	if !host.isSSH() || host.ID == localHostID || state.options.OpenContentWindow == nil {
+	if !host.isSSH() || host.bootTerminal() || host.ID == localHostID || state.terminalOnly {
 		return
 	}
-	for _, w := range state.sftpWindows {
-		if !w.closed && w.session.HostID == host.ID {
-			if w.window != nil {
-				w.window.Show()
+	if !state.sftpPinnedTab {
+		state.sftpPinnedTabRevealed = true
+		state.chrome.geometry.valid = false
+	}
+	w := state.ensureSFTPWorkspaceInitialized()
+	state.clearBroadcast()
+	state.setActiveSection(sectionSFTP)
+	if host.ID != 0 {
+		if existing, side := w.findOpenTabForHost(host.ID); existing != nil {
+			w.selectPaneTab(side, existing.id)
+			if existing.pendingConnect {
+				w.connectPendingTab(existing, false)
+			}
+			state.save()
+			if state.options.Invalidate != nil {
+				state.options.Invalidate()
 			}
 			return
 		}
 	}
-	source := Session{ID: state.nextSessionID, HostID: host.ID, Title: host.Label, Address: state.sessionAddress(host), host: host, phase: sshconn.PhaseConnecting}
-	state.nextSessionID++
-	w := state.newSFTPWindow(&source)
-	w.ownsConnection = true
-	w.show()
-	w.connect()
+	side := w.targetSideForRemoteEntry()
+	w.openRemoteTabFromHost(side, host, "", true)
+	if state.options.Invalidate != nil {
+		state.options.Invalidate()
+	}
 }
 
-// Keep connection progress and errors in the transfer window. A retry replaces
-// only its initial handshake; a live browser/document never changes connection.
-func (w *sftpWindow) connect() {
-	if w.closed || w.view.worker != nil {
+func (tab *sftpPaneTab) connect() {
+	if tab == nil || tab.closed || tab.isLocal() || tab.view.worker != nil {
 		return
 	}
-	state, s := w.owner, &w.session
+	tab.dialOwned(false)
+}
+
+func (tab *sftpPaneTab) dialOwned(automatic bool) {
+	if tab == nil || tab.closed || tab.isLocal() || !tab.ownsConnection {
+		return
+	}
+	w := tab.owner
+	state, s := w.owner, &tab.session
+	if !automatic {
+		state.cancelReconnect(s)
+	}
 	if s.conn != nil {
 		s.conn.Cancel()
 		s.conn = nil
@@ -41,100 +63,115 @@ func (w *sftpWindow) connect() {
 	if state.modalSession == s.ID {
 		state.closeModal()
 	}
-	s.phase, s.version, s.answered, s.otpSent = sshconn.PhaseConnecting, 0, 0, false
-	s.attempt, s.questions, s.role = 0, nil, sshconn.EndpointTarget
+	s.phase, s.version, s.answered, s.prompt, s.otpSent, s.passwordSaveChoice = sshconn.PhaseConnecting, 0, 0, 0, nil, false
+	s.attempt, s.round, s.exchange, s.seenExchange, s.factorAccepted = 0, 0, 0, 0, false
+	s.questions, s.role = nil, sshconn.EndpointTarget
 	s.err, s.hostKey, s.identity = nil, sshconn.HostKeyInfo{}, ""
 	s.pendingSecretName, s.pendingSecretValue = "", ""
 	s.endpoint = sshconn.Endpoint{Host: s.host.Address, Port: s.host.Port, User: state.login(s.host)}
+	s.freezeDialedSSHPolicy(s.host)
 	config, valid := state.sshConfigFor(s, s.host)
 	if !valid {
 		s.phase, s.err = sshconn.PhaseFailed, errors.New(state.status)
-		w.window.Invalidate()
+		w.invalidate()
 		return
 	}
 	if state.shareConnections == shareConnectionsOn {
-		s.conn, _ = state.shareFrom(s, s.host)
+		s.conn, _ = state.shareFrom(s, s.host, 0)
 	}
 	if s.conn == nil {
 		s.conn = state.options.Dial(config)
 	}
 	if s.relay != nil {
-		s.relay.set(func() { w.window.Invalidate(); state.options.Invalidate() })
+		s.relay.set(w.invalidate)
 	}
 	state.pumpSFTPConnections()
-	w.window.Invalidate()
+	w.invalidate()
 }
 
 func (state *State) raiseSFTPAuthentication(session *Session) {
-	if w := state.sftpWindows[session.ID]; w != nil && w.ownsConnection && !w.closed && state.options.Raise != nil {
+	if state.options.Raise == nil {
+		return
+	}
+	if w := state.sftpWorkspace; w != nil && !w.closed {
+		for _, tab := range w.allTabs() {
+			if tab.ownsConnection && tab.session.ID == session.ID {
+				state.options.Raise()
+				return
+			}
+		}
+	}
+	if state.dedicatedFileSession(session.ID) != nil {
 		state.options.Raise()
 	}
 }
 
 func (state *State) pumpSFTPConnections() {
-	for _, w := range state.sftpWindows {
-		if w.closed || !w.ownsConnection || w.session.conn == nil {
+	w := state.sftpWorkspace
+	if w == nil || w.closed {
+		return
+	}
+	for _, tab := range w.allTabs() {
+		if tab.isLocal() || !tab.ownsConnection || tab.session.conn == nil {
 			continue
 		}
-		status := w.session.conn.Status()
-		s := &w.session
+		status := tab.session.conn.Status()
+		s := &tab.session
 		if s.version == status.Version && s.phase == status.Phase {
 			continue
 		}
-		s.version, s.phase, s.attempt = status.Version, status.Phase, status.Attempt
+		s.version, s.phase = status.Version, status.Phase
+		state.adoptAuthPrompt(s, status)
 		s.hostKey, s.questions, s.identity = status.HostKey, status.Questions, status.IdentityPath
 		s.role, s.err = status.EndpointRole, status.Err
 		if status.Endpoint.Host != "" {
 			s.endpoint = status.Endpoint
 		}
-		if status.System != sshconn.SystemUnknown {
+		if shouldAdoptSystem(s.host.System, status.System, status.SystemProvisional) {
 			s.host.System = status.System
 		}
 		if state.modalSession == s.ID && !isPromptPhase(s.phase) {
 			state.closeModal()
 		}
+		state.updateReconnect(s, status)
 		if s.phase == sshconn.PhaseConnected {
 			state.rememberSecret(s)
-			w.startBrowser()
-		}
-		w.view.invalidateDetached()
-	}
-}
-
-// Keep a standalone connection alive for remote documents opened from it, even
-// after its file browser closes. Local documents do not hold the connection.
-func (w *sftpWindow) releaseConnection() {
-	if !w.closed {
-		return
-	}
-	if w.ownsConnection {
-		for _, d := range w.owner.fileWindows.documents {
-			if d.origin == w && !d.local && !d.closed {
-				return
+			if tab.view.worker == nil {
+				tab.startBrowser()
+			} else if tab.boundConn != s.conn {
+				tab.reconnectBrowser(s)
 			}
 		}
-		w.ownsConnection = false
-		if w.session.conn != nil && w.session.conn.Status().Phase != sshconn.PhaseClosed {
-			w.session.conn.Cancel()
-		}
-	}
-	if w.owner.sftpWindows[w.session.ID] == w {
-		delete(w.owner.sftpWindows, w.session.ID)
-	}
-	if session, ok := w.owner.sessionByIDPointer(w.session.ID); ok {
-		w.owner.releaseKeptConnection(session)
+		tab.view.invalidateDetached()
 	}
 }
 
 func (state *State) releaseClosedSFTPConnections() {
-	for _, w := range state.sftpWindows {
-		if w.closed {
-			w.releaseConnection()
+	// Closed remote tabs stay in w.retired only while open file documents or
+	// outgoing remote copies still hold their connection; retry release here as
+	// those settle and drop tabs once their connection is released.
+	w := state.sftpWorkspace
+	if w == nil || len(w.retired) == 0 {
+		return
+	}
+	kept := w.retired[:0]
+	for _, tab := range w.retired {
+		if tab == nil {
+			continue
+		}
+		tab.releaseConnection()
+		if tab.ownsConnection || tab.sourceSessionID != 0 || (tab.view != nil && len(tab.view.outgoingCopies) > 0) {
+			kept = append(kept, tab)
 		}
 	}
+	for i := len(kept); i < len(w.retired); i++ {
+		w.retired[i] = nil
+	}
+	w.retired = kept
 }
 
-// Include standalone SSH authentication without adding invisible terminal tabs.
+// connectionSessions yields every session participating in SSH authentication
+// prompts, including standalone remote tabs opened inside the SFTP workspace.
 func (state *State) connectionSessions() func(func(*Session) bool) {
 	return func(yield func(*Session) bool) {
 		for _, source := range state.dashboard.sources {
@@ -146,11 +183,23 @@ func (state *State) connectionSessions() func(func(*Session) bool) {
 			if !yield(&state.sessions[i]) {
 				return
 			}
-		}
-		for _, w := range state.sftpWindows {
-			if w.ownsConnection && !w.closed {
-				if !yield(&w.session) {
+			if files := state.sessions[i].files; files != nil && files.dedicated != nil && !files.dedicated.ready {
+				if !yield(&files.dedicated.session) {
 					return
+				}
+			}
+		}
+		for _, tunnel := range state.forwardTunnels {
+			if !yield(&tunnel.session) {
+				return
+			}
+		}
+		if w := state.sftpWorkspace; w != nil && !w.closed {
+			for _, tab := range w.allTabs() {
+				if !tab.isLocal() && tab.ownsConnection && !tab.pendingConnect {
+					if !yield(&tab.session) {
+						return
+					}
 				}
 			}
 		}

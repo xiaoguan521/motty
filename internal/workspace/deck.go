@@ -14,13 +14,19 @@ type PaneID uint32
 
 // Deck limits keep accidental splits and corrupted persistence bounded.
 const (
-	MaxWorkspaces       = 32
-	MaxPanes            = 8
+	MaxWorkspaces = 32
+	// MaxPanes is the compiled ceiling for one workspace: the pane scratch
+	// arrays are sized for it, and no setting may raise a limit above it.
+	MaxPanes = 32
+	// DefaultMaxPanes is the limit a deck starts with; MinMaxPanes is the
+	// smallest limit a setting may ask for.
+	DefaultMaxPanes     = 12
+	MinMaxPanes         = 2
 	MinPaneRatio        = float32(0.15)
 	MaxPaneRatio        = float32(0.85)
 	DefaultContextWidth = float32(340)
 	MinContextWidth     = float32(280)
-	MaxContextWidth     = float32(480)
+	MaxContextWidth     = float32(640)
 	DefaultMonitorWidth = float32(320)
 	MinMonitorWidth     = float32(280)
 	MaxMonitorWidth     = float32(640)
@@ -37,8 +43,9 @@ const (
 	ContextSessionDetails
 )
 
-// ContextSide is the edge at which a workspace's context panel is docked.
-// The zero value preserves the original left-docked layout.
+// ContextSide is an edge a panel docks at. A workspace no longer keeps one:
+// the application docks each panel at the side of the tool that opens it, and
+// ContextStateDTO only reads the sides older files kept.
 type ContextSide uint8
 
 const (
@@ -51,11 +58,9 @@ const (
 type ContextState struct {
 	MonitorOpen  bool    // independent monitor, alongside the shared context panel
 	MonitorWidth float32 // zero uses DefaultMonitorWidth
-	MonitorLeft  bool    // false preserves the original right-docked monitor
 	Kind         ContextKind
 	Open         bool
 	Width        float32
-	Side         ContextSide
 }
 
 var (
@@ -74,8 +79,11 @@ type Pane struct {
 
 // WorkspaceInfo is the stable metadata needed to paint workspace tabs.
 type WorkspaceInfo struct {
-	ID     WorkspaceID
-	Title  string
+	ID    WorkspaceID
+	Title string
+	// An empty Color inherits the connection's colour; "none" means the user
+	// explicitly cleared the tab's colour.
+	Color  string
 	Locked bool
 	// Named is set once the user chose Title; a title the terminal reports then
 	// no longer takes its place on the tab.
@@ -85,15 +93,17 @@ type WorkspaceInfo struct {
 }
 
 type workspaceRecord struct {
-	id         WorkspaceID
-	title      string
-	locked     bool
-	named      bool
-	layout     Layout
-	panes      []Pane
-	activePane PaneID
-	context    ContextState
-	revision   uint64
+	paneMaximized bool
+	id            WorkspaceID
+	title         string
+	color         string
+	locked        bool
+	named         bool
+	layout        Layout
+	panes         []Pane
+	activePane    PaneID
+	context       ContextState
+	revision      uint64
 }
 
 // Deck owns workspace tabs, their independent split trees, and pane/session
@@ -104,6 +114,27 @@ type Deck struct {
 	activeWorkspace WorkspaceID
 	nextWorkspace   WorkspaceID
 	nextPane        PaneID
+	// paneLimit is the configured ceiling for one workspace. Zero means the
+	// deck was built without one, which reads as DefaultMaxPanes.
+	paneLimit int
+}
+
+// PaneLimit returns the configured pane ceiling of one workspace.
+func (deck *Deck) PaneLimit() int {
+	return normalizePaneLimit(deck.paneLimit)
+}
+
+// SetPaneLimit stores the configured pane ceiling. Values outside
+// MinMaxPanes..MaxPanes are clamped, so a bad setting cannot wedge the deck.
+func (deck *Deck) SetPaneLimit(limit int) {
+	deck.paneLimit = normalizePaneLimit(limit)
+}
+
+func normalizePaneLimit(limit int) int {
+	if limit == 0 {
+		return DefaultMaxPanes
+	}
+	return min(max(limit, MinMaxPanes), MaxPanes)
 }
 
 // Create appends a workspace containing one empty pane and activates it.
@@ -130,7 +161,7 @@ func (deck *Deck) Workspaces(dst []WorkspaceInfo) []WorkspaceInfo {
 	for index := range deck.workspaces {
 		workspace := &deck.workspaces[index]
 		dst = append(dst, WorkspaceInfo{
-			ID: workspace.id, Title: workspace.title, Locked: workspace.locked, Named: workspace.named,
+			ID: workspace.id, Title: workspace.title, Color: workspace.color, Locked: workspace.locked, Named: workspace.named,
 			ActivePane: workspace.activePane, PaneCount: len(workspace.panes),
 		})
 	}
@@ -185,6 +216,17 @@ func (deck *Deck) Rename(id WorkspaceID, title string) error {
 	return nil
 }
 
+// SetColor sets a tab's own colour without touching the connection's
+// configuration or any other tab.
+func (deck *Deck) SetColor(id WorkspaceID, color string) error {
+	workspace, ok := deck.workspace(id)
+	if !ok {
+		return ErrWorkspaceNotFound
+	}
+	workspace.color = color
+	return nil
+}
+
 // RemoveWorkspace removes a tab and returns the sessions it owned. The next
 // tab at the same index wins; removing the last tab selects its predecessor.
 func (deck *Deck) RemoveWorkspace(id WorkspaceID, sessions []SessionID) ([]SessionID, error) {
@@ -217,7 +259,8 @@ func (deck *Deck) Panes(workspaceID WorkspaceID, dst []Pane) []Pane {
 	if !ok {
 		return dst
 	}
-	order := workspace.layout.Sessions(nil)
+	var scratch [MaxPanes]SessionID
+	order := workspace.layout.Sessions(scratch[:0])
 	for _, item := range order {
 		if pane, ok := workspace.pane(PaneID(item)); ok {
 			dst = append(dst, *pane)
@@ -267,6 +310,15 @@ func (deck *Deck) SetContext(workspaceID WorkspaceID, context ContextState) erro
 	return nil
 }
 
+// Changing focus through insertion or binding must remember the old tab
+// just as selecting another tab directly does.
+func (workspace *workspaceRecord) focusPane(id PaneID) {
+	if workspace.activePane != id {
+		workspace.layout.rememberTabFocus(SessionID(workspace.activePane))
+		workspace.activePane = id
+	}
+}
+
 // ActivatePane makes exactly one existing pane the workspace target.
 func (deck *Deck) ActivatePane(workspaceID WorkspaceID, paneID PaneID) bool {
 	workspace, ok := deck.workspace(workspaceID)
@@ -277,7 +329,7 @@ func (deck *Deck) ActivatePane(workspaceID WorkspaceID, paneID PaneID) bool {
 		return false
 	}
 	if workspace.activePane != paneID {
-		workspace.activePane = paneID
+		workspace.focusPane(paneID)
 		workspace.revision++
 	}
 	deck.activeWorkspace = workspaceID
@@ -300,27 +352,14 @@ func (deck *Deck) PaneForSession(sessionID SessionID) (WorkspaceID, PaneID, bool
 	return 0, 0, false
 }
 
-// Split creates an empty pane after target and makes it active.
+// Split adds an empty pane after the target (after its whole tab if split).
 func (deck *Deck) Split(workspaceID WorkspaceID, target PaneID, axis Axis) (PaneID, error) {
-	workspace, ok := deck.workspace(workspaceID)
-	if !ok {
-		return 0, ErrWorkspaceNotFound
-	}
-	if len(workspace.panes) >= MaxPanes {
-		return 0, ErrPaneLimit
-	}
-	if _, ok := workspace.pane(target); !ok {
-		return 0, ErrPaneNotFound
-	}
-	paneID := deck.allocatePaneID()
-	if err := workspace.layout.Split(SessionID(target), SessionID(paneID), axis, 0.5, After); err != nil {
-		return 0, err
-	}
-	workspace.panes = append(workspace.panes, Pane{ID: paneID})
-	workspace.activePane = paneID
-	workspace.revision++
-	deck.activeWorkspace = workspaceID
-	return paneID, nil
+	return deck.Insert(workspaceID, target, axis, 0.5, After)
+}
+
+// SplitInTab divides the target's tab without adding an entry to the strip.
+func (deck *Deck) SplitInTab(workspaceID WorkspaceID, target PaneID, axis Axis) (PaneID, error) {
+	return deck.insert(workspaceID, target, axis, 0.5, After, true)
 }
 
 // Move places pane beside target inside one workspace while preserving both
@@ -340,7 +379,7 @@ func (deck *Deck) Move(workspaceID WorkspaceID, paneID, target PaneID, axis Axis
 	if err := workspace.layout.Move(SessionID(paneID), SessionID(target), axis, ratio, placement); err != nil {
 		return err
 	}
-	workspace.activePane = paneID
+	workspace.focusPane(paneID)
 	workspace.revision++
 	deck.activeWorkspace = workspaceID
 	return nil
@@ -357,29 +396,23 @@ func (deck *Deck) ClosePane(workspaceID WorkspaceID, paneID PaneID) (SessionID, 
 	if index < 0 {
 		return 0, ErrPaneNotFound
 	}
-	visual := workspace.layout.Sessions(nil)
-	visualIndex := 0
-	for at, item := range visual {
-		if PaneID(item) == paneID {
-			visualIndex = at
-			break
-		}
+	// A background shell can exit while the user is typing in another pane.
+	next := workspace.activePane
+	if next == paneID {
+		visual := workspace.layout.Sessions(nil)
+		at := slices.Index(visual, SessionID(paneID))
+		next = PaneID(workspace.layout.focusAfterClose(visual, at))
 	}
 	sessionID := workspace.panes[index].SessionID
 	if err := workspace.layout.Remove(SessionID(paneID)); err != nil {
 		return 0, err
 	}
 	workspace.panes = slices.Delete(workspace.panes, index, index+1)
+	if len(workspace.panes) < 2 {
+		workspace.paneMaximized = false
+	}
 	workspace.revision++
-	if len(workspace.panes) == 0 {
-		workspace.activePane = 0
-		return sessionID, nil
-	}
-	next := visualIndex + 1
-	if next >= len(visual) {
-		next = visualIndex - 1
-	}
-	workspace.activePane = PaneID(visual[next])
+	workspace.activePane = next
 	return sessionID, nil
 }
 
@@ -397,7 +430,7 @@ func (deck *Deck) EnsurePane(workspaceID WorkspaceID) (PaneID, error) {
 		return 0, err
 	}
 	workspace.panes = append(workspace.panes, Pane{ID: paneID})
-	workspace.activePane = paneID
+	workspace.focusPane(paneID)
 	workspace.revision++
 	return paneID, nil
 }
@@ -427,7 +460,7 @@ func (deck *Deck) Bind(workspaceID WorkspaceID, paneID PaneID, sessionID Session
 		return ErrPaneFull
 	}
 	pane.SessionID = sessionID
-	workspace.activePane = paneID
+	workspace.focusPane(paneID)
 	workspace.revision++
 	deck.activeWorkspace = workspaceID
 	return nil
@@ -565,7 +598,7 @@ func normalizeContext(context ContextState) ContextState {
 }
 
 func validateContext(context ContextState) error {
-	if context.Kind > ContextSessionDetails || context.Side > ContextRight || context.Open && context.Kind == ContextNone ||
+	if context.Kind > ContextSessionDetails || context.Open && context.Kind == ContextNone ||
 		context.Width != context.Width || context.Width != 0 && (context.Width < MinContextWidth || context.Width > MaxContextWidth) {
 		return ErrInvalidLayout
 	}
